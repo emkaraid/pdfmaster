@@ -225,7 +225,12 @@ class EmptyState(QWidget):
             folder = os.path.dirname(p)
             if folder.startswith(home):
                 folder = "~" + folder[len(home):]
-            b = QPushButton(icons.icon("page"), f"  {os.path.basename(p)}    ·  {folder}")
+            b = QPushButton(icons.icon("page"), "")
+            name = os.path.basename(p)
+            caption = f"{name}    ·  {folder}"
+            if b.fontMetrics().horizontalAdvance(caption) > 414:
+                caption = b.fontMetrics().elidedText(name, Qt.ElideMiddle, 414)
+            b.setText("  " + caption.replace("&", "&&"))
             b.setProperty("recent", True)
             b.setToolTip(p)
             b.setCursor(Qt.PointingHandCursor)
@@ -240,7 +245,7 @@ class MainWindow(QMainWindow):
         self.quitting = False   # выход из программы (⌘Q), а не просто закрытие окна
         theme.apply(QApplication.instance())
         self.setWindowTitle(APP_TITLE)
-        self.setUnifiedTitleAndToolBarOnMac(True)
+        self.setUnifiedTitleAndToolBarOnMac(False)
         self.setAcceptDrops(True)
         self.resize(1400, 900)
         g = ctx.settings.value("geometry")
@@ -496,17 +501,34 @@ class MainWindow(QMainWindow):
         w = tb.widgetForAction(self.a_find)
         if w is not None:
             w.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        for a, short in ((self.a_organize, "Листы"), (self.a_modes["edit"], "Править"),
+        for a, short in ((self.a_open, "Открыть"), (self.a_save, "Сохранить"), (self.a_organize, "Листы"), (self.a_modes["edit"], "Править"),
                          (self.a_modes["addtext"], "Текст"), (self.a_modes["erase"], "Стереть"),
                          (self.a_modes["stamp"], "Подпись"), (self.a_optimize, "Оптимизировать"),
                          (self.a_print, "Печать")):
             a.setIconText(short)
-        for a in (*self.a_modes.values(), self.a_organize, self.a_open, self.a_save, self.a_optimize, self.a_print):
-            w = tb.widgetForAction(a)
-            if w is not None:
-                w.setCursor(Qt.PointingHandCursor)
-                w.setMinimumWidth(58)
         self.toolbar = tb
+        self._toolbar_buttons = (*self.a_modes.values(), self.a_organize, self.a_open,
+                                 self.a_save, self.a_optimize, self.a_print)
+        self._toolbar_layout = None
+        self._fit_toolbar()
+
+    def _fit_toolbar(self) -> None:
+        layout = "small" if self.width() < 1120 else "compact" if self.width() < 1280 else "full"
+        if layout == self._toolbar_layout:
+            return
+        self._toolbar_layout = layout
+        for a in self._toolbar_buttons:
+            compact = layout != "full"
+            if a is self.a_optimize:
+                a.setIconText("Сжать PDF" if compact else "Оптимизировать")
+            icon_only = (layout == "small" or (compact and a in (self.a_open, self.a_save)))
+            w = self.toolbar.widgetForAction(a)
+            if w is not None:
+                w.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
+                w.setCursor(Qt.PointingHandCursor)
+                w.ensurePolished()
+                label_width = 22 if icon_only else w.fontMetrics().horizontalAdvance(a.iconText())
+                w.setMinimumWidth(label_width + (32 if a is self.a_save else 18))
 
     def _build_status(self) -> None:
         sb = self.statusBar()
@@ -589,8 +611,8 @@ class MainWindow(QMainWindow):
         close = QToolButton()
         close.setObjectName("tabClose")
         close.setIcon(icons.icon("close"))
-        close.setIconSize(QSize(12, 12))
-        close.setFixedSize(22, 22)
+        close.setIconSize(QSize(16, 16))
+        close.setFixedSize(24, 24)
         close.setCursor(Qt.PointingHandCursor)
         close.setToolTip("Закрыть вкладку (⌘W)")
         close.clicked.connect(lambda _=False, t=t: self.close_tab(self.tabs.indexOf(t)))
@@ -614,7 +636,7 @@ class MainWindow(QMainWindow):
         if i < 0:
             return
         name = t.model.name
-        self.tabs.setTabText(i, ("● " if t.model.dirty else "") + name)
+        self.tabs.setTabText(i, ("● " if t.model.dirty else "") + name.replace("&", "&&"))
         self.tabs.setTabToolTip(i, t.model.path or name)
         if t is self.tab():
             self.setWindowTitle(f"{name}[*] — {APP_TITLE}")
@@ -647,6 +669,8 @@ class MainWindow(QMainWindow):
     def _drop_tab(self, i: int) -> None:
         t = self.tabs.widget(i)
         self.tabs.removeTab(i)
+        shared = {aid for tab in self.tabs_list() for aid in tab.model.assets}
+        self.ctx.service.release(t.model.sources, t.model.assets.keys() - shared)
         t.deleteLater()
         if self.tabs.count() == 0:
             self.stack.setCurrentWidget(self.empty)
@@ -693,7 +717,11 @@ class MainWindow(QMainWindow):
             self.merge_paths(sorted(paths, key=lambda p: os.path.basename(p).lower()))
 
     def merge_paths(self, paths: list[str]) -> None:
-        m = open_model(self, paths[0])
+        try:
+            m = open_model(self, paths[0])
+        except Exception as e:
+            QMessageBox.critical(self, "Не получилось объединить файлы", f"{os.path.basename(paths[0])}\n{e}")
+            return
         if m is None:
             return
         base = os.path.splitext(os.path.basename(paths[0]))[0]
@@ -701,8 +729,7 @@ class MainWindow(QMainWindow):
         m.name = f"{base}_объединённый.pdf"
         t = self.add_tab(m)
         t.insert_files(paths[1:], len(m.pages))
-        m.reset_history()
-        m._saved_at = -1  # новый документ — не сохранён
+        m.reset_history(saved=False)
         self._update_tab_title(t)
 
     def _fill_recent(self) -> None:
@@ -888,6 +915,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
+        if hasattr(self, "_toolbar_buttons"):
+            self._fit_toolbar()
         if self.toast.isVisible():
             self.toast.move((self.width() - self.toast.width()) // 2, self.height() - self.toast.height() - 42)
 

@@ -105,8 +105,15 @@ def main(argv: list[str] | None = None) -> int:
             ready = t is not None and all(it.base is not None for it, _ in t.view.visible_pages(0))
             if ready or check.n > 150:
                 win.grab().save(shot)
+                from PIL import Image, features
+                import io
+                # Проверяем наличие кодека и плагина Pillow именно в установленной сборке.
+                encoded = io.BytesIO()
+                if features.check("jpg_2000"):
+                    Image.new("RGB", (64, 64), "white").save(encoded, "JPEG2000", irreversible=True,
+                                                           quality_mode="rates", quality_layers=[85], mct=1)
                 with open(shot + ".txt", "w") as f:
-                    f.write(f"ready={ready} tabs={win.tabs.count()} pages={len(t.model.pages) if t else 0}\n")
+                    f.write(f"ready={ready} tabs={win.tabs.count()} pages={len(t.model.pages) if t else 0} jpeg2000={encoded.tell() > 0}\n")
                 app.quit()
                 return
             check.n += 1

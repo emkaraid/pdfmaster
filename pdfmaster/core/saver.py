@@ -86,7 +86,7 @@ def save_options(main, options: dict) -> dict:
                   clean=True, use_objstms=1)
     # зашифрованный паролем на открытие файл сохраняем с тем же паролем;
     # ограничения «только чтение» без пароля снимаем (об этом предупреждаем в интерфейсе)
-    if getattr(main, "user_password", False) and main.password:
+    if getattr(main, "user_password", False) and main.password and not options.get("print_temp"):
         kw.update(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=main.password,
                   owner_pw=main.password + secrets.token_hex(4))
     else:
@@ -142,26 +142,29 @@ def save(sources: dict, state: dict, assets: dict, path: str, options: dict | No
     opt = options.get("optimize")
     if pristine and not comp and not opt and not main.restricted:
         # ничего не менялось — пишем исходные байты как есть
-        write_atomic(path, lambda tmp: open(tmp, "wb").write(main.data))
+        def copy_original(tmp):
+            with open(tmp, "wb") as file:
+                file.write(main.data)
+        write_atomic(path, copy_original)
         return {"size": len(main.data), "pages": main.page_count}
-    doc = build_document(sources, state, assets, page_ids)
-    if _uses_substitute_fonts(state, set(page_ids) if page_ids else None):
-        try:
-            doc.subset_fonts()
-        except Exception:
-            pass
-    if comp:
-        try:
-            doc.rewrite_images(dpi_threshold=comp["dpi_threshold"], dpi_target=comp["dpi_target"],
-                               quality=comp["quality"], lossy=True, lossless=True, bitonal=False)
-        except Exception:
-            pass
-    kw = save_options(main, options)
-    if opt:
-        from . import optimize
-        optimize.apply(doc, opt)
-        kw.update(optimize.save_kwargs(opt))
-    write_atomic(path, lambda tmp: doc.save(tmp, **kw))
-    n = doc.page_count
-    doc.close()
-    return {"size": os.path.getsize(path), "pages": n}
+    with build_document(sources, state, assets, page_ids) as doc:
+        if _uses_substitute_fonts(state, set(page_ids) if page_ids else None):
+            try:
+                doc.subset_fonts()
+            except Exception:
+                pass
+        if comp:
+            try:
+                doc.rewrite_images(dpi_threshold=comp["dpi_threshold"], dpi_target=comp["dpi_target"],
+                                   quality=comp["quality"], lossy=True, lossless=True, bitonal=False)
+            except Exception:
+                pass
+        kw = save_options(main, options)
+        details = {}
+        if opt:
+            from . import optimize
+            details = optimize.apply(doc, opt)
+            kw.update(optimize.save_kwargs(opt))
+        write_atomic(path, lambda tmp: doc.save(tmp, **kw))
+        n = doc.page_count
+    return {"size": os.path.getsize(path), "pages": n, **details}

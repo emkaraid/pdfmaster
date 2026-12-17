@@ -1,4 +1,4 @@
-"""«Проверить обновления»: только по кнопке, один запрос к GitHub.
+"""«Проверить обновления»: только по кнопке пользователя.
 
 Программа сама в сеть не ходит. По нажатию она спрашивает у GitHub последний
 выпуск, и если он новее — скачивает установщик для этой системы в «Загрузки»
@@ -66,11 +66,13 @@ class _Bridge(QObject):
 class Updater:
     def __init__(self, parent):
         self.parent = parent
-        self.bridge = _Bridge()
-        self.bridge.done.connect(self._checked)
+        self.busy = False
 
     def check(self) -> None:
-        self.bridge.done.disconnect()
+        if self.busy:
+            return
+        self.busy = True
+        self.bridge = _Bridge()
         self.bridge.done.connect(self._checked)
         QApplication.setOverrideCursor(Qt.WaitCursor)
 
@@ -83,6 +85,7 @@ class Updater:
         threading.Thread(target=work, daemon=True).start()
 
     def _checked(self, info, err) -> None:
+        self.busy = False
         QApplication.restoreOverrideCursor()
         cur = version()
         if err is not None:
@@ -112,15 +115,28 @@ class Updater:
 
     def _download(self, info) -> None:
         dest_dir = os.path.join(os.path.expanduser("~"), "Downloads")
-        os.makedirs(dest_dir, exist_ok=True)
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self.parent, "Обновление", f"Не удалось открыть папку загрузок. {exc}")
+            return
+        self.busy = True
         dest = os.path.join(dest_dir, info["name"])
         prog = QProgressDialog("Скачиваю обновление…", "Отмена", 0, max(1, info["size"]), self.parent)
         prog.setWindowTitle("Обновление")
         prog.setWindowModality(Qt.WindowModal)
         prog.setMinimumDuration(0)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
+        prog.setValue(0)
         cancel = {"v": False}
         prog.canceled.connect(lambda: cancel.__setitem__("v", True))
-        self.bridge.progress.connect(lambda a, b: (prog.setMaximum(max(1, b)), prog.setValue(a)))
+        def progress(got, total):
+            if not cancel["v"]:
+                prog.setMaximum(total)
+                prog.setValue(got)
+
+        self.bridge.progress.connect(progress)
         self.bridge.done.disconnect()
         self.bridge.done.connect(lambda path, err: self._downloaded(prog, path, err))
 
@@ -140,6 +156,10 @@ class Updater:
                         f.write(chunk)
                         got += len(chunk)
                         self.bridge.progress.emit(got, total)
+                if cancel["v"]:
+                    raise RuntimeError("отменено")
+                if not got or (total and got != total):
+                    raise RuntimeError("Установщик скачан не полностью. Повторите загрузку.")
                 os.replace(tmp, dest)
                 self.bridge.done.emit(dest, None)
             except Exception as e:
@@ -152,7 +172,14 @@ class Updater:
         threading.Thread(target=work, daemon=True).start()
 
     def _downloaded(self, prog, path, err) -> None:
+        self.busy = False
+        canceled = prog.wasCanceled()
         prog.close()
+        prog.deleteLater()
+        self.bridge.progress.disconnect()
+        self.bridge.done.disconnect()
+        if canceled:
+            return
         if err is not None:
             if str(err) != "отменено":
                 QMessageBox.warning(self.parent, "Обновление", f"Не удалось скачать: {err}")
@@ -160,10 +187,10 @@ class Updater:
         if sys.platform.startswith("win"):
             QMessageBox.information(self.parent, "Обновление",
                                     "Установщик скачан. Программа закроется, и откроется установка новой версии.")
-            os.startfile(path)  # noqa: S606 — запуск скачанного установщика по согласию пользователя
-            self.parent.close()
+            if self.parent.close():
+                os.startfile(path)  # noqa: S606 — пользователь подтвердил установку и закрыл документы
         else:
             subprocess.Popen(["open", path])
             QMessageBox.information(self.parent, "Обновление",
-                                    "Образ с новой версией открыт. Закройте программу и перетащите "
+                                    "Образ с новой версией открыт. Завершите PDFMaster через ⌘Q и перетащите "
                                     "«PDFMaster» в «Программы» с заменой.")

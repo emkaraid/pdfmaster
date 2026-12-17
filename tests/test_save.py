@@ -173,3 +173,96 @@ def test_optimize_like_acrobat(fx, tmp_path):
                {"optimize": {**optimize.DEFAULT, "to_gray": True, "threshold": 200, "dpi": 150}})
     pix = fitz.Pixmap(fitz.open(out), fitz.open(out)[1].get_images()[0][0])
     assert pix.n - pix.alpha == 1 and pix.width < 1500
+
+
+def test_phone_scans_rotated_72dpi(tmp_path):
+    import io
+    from PIL import Image
+
+    # Размер листа в пунктах совпадает с размером снимка в пикселях.
+    data = io.BytesIO()
+    Image.effect_noise((1600, 2300), 35).convert("RGB").save(data, "JPEG", quality=86)
+    source = tmp_path / "phone.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=1600, height=2300)
+        page.insert_image(page.rect, stream=data.getvalue())
+        page.insert_text((100, 100), "OCR", render_mode=3)
+        page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(50, 50, 100, 100), "uri": "https://example.org/"})
+        page.add_text_annot((100, 200), "note")
+        page.set_rotation(90)
+        doc.save(source)
+
+    m = DocModel.open(str(source))
+    target = tmp_path / "compressed.pdf"
+    info = saver.save(m.sources, m.job_state(), m.assets, str(target), {"optimize": {"phone_scans": True}})
+    assert info["scans"] == 1
+    assert target.stat().st_size < source.stat().st_size
+    with fitz.open(target) as doc:
+        page = doc[0]
+        assert page.rotation == 90
+        assert "OCR" in page.get_text()
+        assert page.get_links()[0]["uri"] == "https://example.org/"
+        assert page.first_annot.info["content"] == "note"
+        assert page.get_images()[0][8] == "JPXDecode"
+        assert page.get_pixmap(matrix=fitz.Matrix(0.1, 0.1)).width == 230
+
+
+def test_saved_state_after_new_undo_branch(fx):
+    m = DocModel.open(fx["pages"])
+    ids = [m.pages[0]["id"]]
+    m.rotate_pages(ids)
+    old = m.history_snapshot()
+    m.mark_saved()
+    m.undo()
+    m.rotate_pages(ids, 180)
+    assert m.dirty
+    m.mark_saved(old)  # запоздалый результат фоновой записи
+    assert m.dirty
+    m.mark_saved()
+    assert not m.dirty
+
+
+def test_merged_document_never_uses_single_source_fast_path(fx, tmp_path):
+    m = DocModel.open(fx["pages"])
+    sid = m.add_file_source(fx["act"])
+    m.insert_source_pages(sid, len(m.pages))
+    m.reset_history(saved=False)
+    assert m.dirty and not m.is_pristine()
+    m.mark_saved()
+    assert not m.dirty and not m.is_pristine()
+    target = tmp_path / "merged.pdf"
+    saver.save(m.sources, m.job_state(), m.assets, str(target), {"pristine": m.is_pristine()})
+    with fitz.open(target) as merged:
+        assert len(merged) == 7
+
+
+def test_password_print_job_readable_by_driver(fx, tmp_path):
+    src = tmp_path / "pw.pdf"
+    with fitz.open(fx["act"]) as doc:
+        doc.save(src, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="secret", owner_pw="owner")
+    m = DocModel.open(str(src), password="secret")
+    path = tmp_path / "job.pdf"
+    path.touch(mode=0o600)
+    saver.save(m.sources, m.job_state(), m.assets, str(path), {"print_temp": True})
+    with fitz.open(path) as job:
+        assert not job.needs_pass and "1 250 000" in job[0].get_text()
+    with fitz.open(src) as original:
+        assert original.needs_pass
+
+
+def test_phone_scan_skip_inset_and_repeat(tmp_path):
+    import io
+    from PIL import Image
+    from pdfmaster.core.phone_scans import compress_scans
+    data = io.BytesIO()
+    Image.effect_noise((1600, 1600), 35).save(data, "JPEG", quality=85)
+    with fitz.open() as doc:
+        page = doc.new_page(width=800, height=800)
+        xref = page.insert_image(fitz.Rect(10, 10, 100, 100), stream=data.getvalue())
+        assert not compress_scans(doc)
+        assert doc.xref_stream_raw(xref) == data.getvalue()
+        page = doc.new_page(width=800, height=800)
+        page.insert_image(page.rect, xref=xref)
+        assert compress_scans(doc) == 1
+        after = doc.xref_stream_raw(xref)
+        assert not compress_scans(doc) and doc.xref_stream_raw(xref) == after

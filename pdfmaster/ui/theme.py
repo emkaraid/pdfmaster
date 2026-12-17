@@ -120,6 +120,14 @@ def stylesheet() -> str:
     t = tokens()
     up, down = _chevron_png(t["text2"], True), _chevron_png(t["text2"], False)
     return f"""
+QDialog#optimizeDialog QTableWidget {{
+    background: {t['surface']}; alternate-background-color: {t['surface2']}; color: {t['text']};
+    border: 1px solid {t['border']}; border-radius: 8px; padding: 5px;
+}}
+QDialog#optimizeDialog QHeaderView::section {{
+    color: {t['text2']}; background: {t['surface']}; border: none;
+    border-bottom: 1px solid {t['border']}; padding: 7px 4px; font-weight: 600;
+}}
 QMainWindow, QStackedWidget#rootStack, QWidget#welcome {{ background: {t['bg']}; }}
 
 /* ---------- панель инструментов ---------- */
@@ -142,6 +150,13 @@ QFrame#pill {{ background: {t['surface2']}; border: 1px solid {t['border']}; bor
 QFrame#pill QToolButton {{ border: none; border-radius: 7px; padding: 3px 5px; color: {t['text2']}; }}
 QFrame#pill QToolButton:hover {{ background: {t['hover']}; color: {t['text']}; }}
 QFrame#pill QToolButton:pressed {{ background: {t['pressed']}; }}
+QFrame#organizerBar {{ background: {t['surface']}; border-bottom: 1px solid {t['border']}; }}
+QFrame#organizerBar QToolButton {{
+    background: transparent; color: {t['text']}; border: none; border-radius: 6px; padding: 5px;
+}}
+QFrame#organizerBar QToolButton:hover {{ background: {t['hover']}; }}
+QFrame#organizerBar QToolButton:pressed {{ background: {t['pressed']}; }}
+QListWidget#pageGrid {{ background: {t['canvas']}; border: none; outline: none; }}
 
 /* ---------- вкладки документов ---------- */
 QTabWidget::pane {{ border: none; }}

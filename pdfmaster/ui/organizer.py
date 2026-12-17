@@ -18,10 +18,9 @@ class Organizer(QWidget):
         lay.setSpacing(0)
         bar = QFrame()
         bar.setObjectName("organizerBar")
-        bar.setStyleSheet("#organizerBar { border-bottom: 1px solid palette(midlight); }")
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(12, 6, 12, 6)
-        title = QLabel("Систематизировать листы")
+        title = QLabel("Листы")
         f = title.font()
         f.setBold(True)
         f.setPointSizeF(f.pointSizeF() + 1)
@@ -48,14 +47,14 @@ class Organizer(QWidget):
         btn("Извлечь…", "extract", lambda: self._act("extract"), "Выбранные листы — в отдельный PDF")
         btn("Разделить…", "split", tab.split_doc, "По диапазонам или каждые N листов")
         self.info = QLabel("")
-        self.info.setStyleSheet("color: palette(mid); margin-left: 10px;")
+        self.info.setProperty("role", "hint")
         bl.addWidget(self.info)
         bl.addStretch(1)
         bl.addWidget(QLabel("Размер:"))
         self.size = QSlider(Qt.Horizontal)
         self.size.setRange(100, 340)
         self.size.setValue(170)
-        self.size.setFixedWidth(140)
+        self.size.setMaximumWidth(140)
         bl.addWidget(self.size)
         done = QPushButton("Готово")
         done.setDefault(True)
@@ -84,7 +83,7 @@ class Organizer(QWidget):
 
     def _sel_changed(self, pids) -> None:
         n = len(pids)
-        self.info.setText(f"Выбрано листов: {n} из {len(self.tab.model.pages)}" if n
+        self.info.setText(f"Выбрано {n} из {len(self.tab.model.pages)}" if n
                           else f"Листов: {len(self.tab.model.pages)}")
 
     def _insert_menu(self) -> None:

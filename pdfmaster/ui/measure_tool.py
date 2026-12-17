@@ -36,7 +36,7 @@ class MeasurePanel(QWidget):
         lay.addWidget(hint)
         self.kind = QButtonGroup(self)
         row = QHBoxLayout()
-        for i, (k, name) in enumerate((("dist", "Расстояние"), ("poly", "Ломаная"), ("area", "Площадь"))):
+        for i, (k, name) in enumerate((("dist", "Длина"), ("poly", "Ломаная"), ("area", "Площадь"))):
             rb = QRadioButton(name)
             rb.setProperty("k", k)
             self.kind.addButton(rb, i)
@@ -58,7 +58,7 @@ class MeasurePanel(QWidget):
         self.file_scale.setProperty("role", "hint")
         self.file_scale.setWordWrap(True)
         lay.addWidget(self.file_scale)
-        cal = QPushButton("Откалибровать по известному отрезку…")
+        cal = QPushButton("Калибровать масштаб…")
         cal.setToolTip("Измерьте отрезок известной длины (например, размер на плане) и введите его длину")
         cal.clicked.connect(self.calibrate.emit)
         lay.addWidget(cal)
@@ -89,7 +89,7 @@ class MeasurePanel(QWidget):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         lay.addWidget(self.list)
         r3 = QHBoxLayout()
-        doc = QPushButton("Нанести в документ")
+        doc = QPushButton("Добавить в PDF")
         doc.setToolTip("Записать измерения в PDF размерными линиями с подписями")
         doc.clicked.connect(self.toDocument.emit)
         clr = QPushButton("Очистить")

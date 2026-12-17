@@ -464,3 +464,100 @@ def test_ui_fit_zoom_settles_for_single_landscape_page(ui, tmp_path):
         win.resize(1400, 900)
         tab.model.mark_saved()
         win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_close_releases_sources_and_cancels_pending_search(ui, fx, tmp_path):
+    app, ctx, win = ui
+    tab, _ = open_copy(app, win, fx["pages"], tmp_path)
+    sid = tab.model.main
+    assert sid in ctx.service._sources
+    tab.open_search()
+    tab.search("Лист")
+    tab.close_search()
+    pump(app)
+    assert not tab._search["flat"]
+    win.close_tab(win.tabs.indexOf(tab))
+    pump(app)
+    assert sid not in ctx.service._sources
+    assert all(sid not in p.sids for p in ctx.service._procs)
+
+
+def test_optimized_copy_does_not_save_or_replace_source(ui, fx, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    app, ctx, win = ui
+    tab, path = open_copy(app, win, fx["pages"], tmp_path)
+    tab.model.rotate_pages([tab.model.pages[0]["id"]])
+    answers = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    for opts in ({"clean": True}, {"phone_scans": True}):
+        tab._save_to(path, extra={"optimize": opts}, done_cb=answers.append)
+    assert answers == [False, False]
+    target = tmp_path / "copy.pdf"
+    tab._save_to(str(target), extra={"optimize": {"phone_scans": True}}, done_cb=answers.append)
+    assert not tab.can_close()
+    assert pump(app, until=lambda: len(answers) == 3)
+    assert answers[-1] and tab.model.dirty and tab.model.path == path
+    with fitz.open(target) as copy:
+        assert copy[0].rotation == 90
+    with fitz.open(path) as original:
+        assert original[0].rotation == 0
+
+
+def test_optimizer_switch_profiles_and_close(ui, fx, tmp_path):
+    from pdfmaster.ui.optimize_dialog import OptimizeDialog
+    from pdfmaster.core import optimize
+    app, _, win = ui
+    tab, _ = open_copy(app, win, fx["act"], tmp_path)
+    dlg = OptimizeDialog(tab, tab)
+    dlg.show()
+    assert dlg.options() == optimize.DEFAULT
+    dlg.images.setChecked(False)
+    assert not dlg.quality.isEnabled()
+    dlg.preset.setCurrentIndex(dlg.preset.findData("phone_scans"))
+    assert dlg.options() == {"phone_scans": True} and dlg.scroll.isHidden()
+    dlg.preset.setCurrentIndex(dlg.preset.findData("print"))
+    assert dlg.options()["dpi"] == 300 and dlg.quality.isEnabled()
+    dlg.reject()
+    dlg.deleteLater()
+    win.close_tab(win.tabs.indexOf(tab))
+    pump(app)
+
+
+def test_print_cancel_before_worker_finishes(ui, fx, tmp_path, monkeypatch):
+    from pdfmaster.ui import printing
+    app, _, win = ui
+    tab, _ = open_copy(app, win, fx["pages"], tmp_path)
+    target = tmp_path / "canceled.pdf"
+    jobs = []
+    def accept(dialog):
+        dialog.printer().setOutputFileName(str(target))
+        return 1
+    monkeypatch.setattr(printing.QPrintDialog, "exec", accept)
+    monkeypatch.setattr(tab.service, "submit", lambda kind, args, **kw: jobs.append((args, kw)))
+    printing.print_document(tab)
+    assert tab._printing and not tab.can_close()
+    tab.findChild(printing.QProgressDialog).cancel()
+    args, job = jobs[0]
+    job["callback"](None)
+    assert not target.exists() and not os.path.exists(args[1]) and not tab._printing
+
+
+def test_update_rejects_truncated_file(ui, tmp_path, monkeypatch):
+    import io
+    from pdfmaster.ui import updates
+    app, _, win = ui
+    updater = updates.Updater(win)
+    monkeypatch.setattr(updates.os.path, "expanduser", lambda _: str(tmp_path))
+    warnings = []
+    monkeypatch.setattr(updates.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    def truncated(*args, **kwargs):
+        response = io.BytesIO(b"short")
+        response.headers = {"Content-Length": "256"}
+        return response
+    monkeypatch.setattr(updates.urllib.request, "urlopen", truncated)
+    updater.bridge = updates._Bridge()
+    updater.bridge.done.connect(updater._checked)
+    updater._download({"url": "https://example.org/update", "name": "test.dmg", "size": 0})
+    assert pump(app, until=lambda: not updater.busy)
+    assert warnings and "не полностью" in warnings[0]
+    assert not list((tmp_path / "Downloads").iterdir())

@@ -89,6 +89,19 @@ class Worker:
 
     def handle(self, msg):
         kind = msg[0]
+        if kind == "release":
+            _, sids, aids = msg
+            for cache in (self.dls, self.baked):
+                for key in list(cache):
+                    if key[0] in sids:
+                        del cache[key]
+            for sid in sids:
+                src = self.sources.pop(sid, None)
+                if src:
+                    src.doc.close()
+            for aid in aids:
+                self.assets.pop(aid, None)
+            return None
         if kind == "src":
             _, sid, name, data, password = msg
             if sid not in self.sources:

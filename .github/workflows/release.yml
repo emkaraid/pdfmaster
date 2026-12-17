@@ -17,7 +17,7 @@ env:
 jobs:
   mac:
     name: Mac (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -47,7 +47,7 @@ jobs:
         run: |
           "dist/PDFMaster.app/Contents/MacOS/PDFMaster" "$PWD/tests/fixtures/act_word.pdf"
           cat "$PDFM_SELFTEST_SHOT.txt"
-          grep -q "ready=True" "$PDFM_SELFTEST_SHOT.txt"
+          grep -q "ready=True .*jpeg2000=True" "$PDFM_SELFTEST_SHOT.txt"
       - name: Образ DMG
         run: bash packaging/make_dmg.sh
       - uses: actions/upload-artifact@v4
@@ -92,7 +92,7 @@ jobs:
         run: |
           $p = Start-Process -FilePath "dist\PDFMaster\PDFMaster.exe" -ArgumentList "`"$PWD\tests\fixtures\act_word.pdf`"" -PassThru -Wait
           Get-Content "$env:PDFM_SELFTEST_SHOT.txt"
-          if (-not (Select-String -Path "$env:PDFM_SELFTEST_SHOT.txt" -Pattern "ready=True" -Quiet)) { exit 1 }
+          if (-not (Select-String -Path "$env:PDFM_SELFTEST_SHOT.txt" -Pattern "ready=True .*jpeg2000=True" -Quiet)) { exit 1 }
       - name: Установщик
         shell: pwsh
         run: |

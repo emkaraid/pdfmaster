@@ -63,10 +63,12 @@ class RenderService(QObject):
         self._sources: dict[str, tuple] = {}
         self._assets: dict[str, bytes] = {}
         self._cbs: dict[int, tuple] = {}
+        self._stopping = False
         self._arrived.connect(self._on_arrived)
         self._procs = [_Proc(self._ctx, i, self._from_thread) for i in range(n)]
 
     def shutdown(self) -> None:
+        self._stopping = True
         for p in self._procs:
             try:
                 p.send(None)
@@ -84,6 +86,31 @@ class RenderService(QObject):
 
     def add_asset(self, aid: str, png: bytes) -> None:
         self._assets[aid] = png
+
+    def release(self, sids, aids) -> None:
+        """Источники принадлежат одной вкладке, картинки могут быть общими."""
+        sids, aids = set(sids), set(aids)
+        for sid in sids:
+            self._sources.pop(sid, None)
+        for aid in aids:
+            self._assets.pop(aid, None)
+        for _, _, job in self._heap:
+            if not sids.isdisjoint(job["sids"]):
+                job["alive"] = False
+                self._cbs.pop(job["rid"], None)
+                if self._by_key.get(job["key"]) is job:
+                    del self._by_key[job["key"]]
+        for p in self._procs:
+            if p.busy and not sids.isdisjoint(p.busy["sids"]):
+                self._cbs.pop(p.busy["rid"], None)
+            drop, images = sids & p.sids, aids & p.aids
+            if drop or images:
+                try:
+                    p.send(("release", drop, images))
+                except OSError:
+                    continue  # сигнал dead перезапустит процесс
+                p.sids.difference_update(drop)
+                p.aids.difference_update(images)
 
     # ------------------------------------------------------------ задачи
 
@@ -106,6 +133,9 @@ class RenderService(QObject):
         return rid
 
     def cancel(self, key) -> None:
+        for p in self._procs:
+            if p.busy and p.busy["key"] == key:
+                self._cbs.pop(p.busy["rid"], None)
         job = self._by_key.pop(key, None)
         if job is not None and job["alive"]:
             job["alive"] = False
@@ -152,7 +182,8 @@ class RenderService(QObject):
             p.proc.terminate()
         except Exception:
             pass
-        self._procs[i] = _Proc(self._ctx, p.idx, self._from_thread)
+        # Запоздалый dead от старого процесса не должен останавливать новый.
+        self._procs[i] = _Proc(self._ctx, max(x.idx for x in self._procs) + 1, self._from_thread)
 
     def _from_thread(self, idx: int, res) -> None:
         self._arrived.emit(idx, res)
@@ -160,17 +191,17 @@ class RenderService(QObject):
     @Slot(int, object)
     def _on_arrived(self, idx: int, res) -> None:
         p = next((x for x in self._procs if x.idx == idx), None)
+        if self._stopping or p is None:
+            return
         if res[0] == "dead":
-            if p is not None:
-                job = p.busy
-                p.busy = None
-                self._restart(p)
-                if job:
-                    self._fail(job["rid"], "процесс отрисовки завершился аварийно")
+            job = p.busy
+            p.busy = None
+            self._restart(p)
+            if job:
+                self._fail(job["rid"], "процесс отрисовки завершился аварийно")
             self._pump()
             return
-        if p is not None:
-            p.busy = None
+        p.busy = None
         rid = res[1]
         if res[0] == "error":
             self._fail(rid, res[2] + ("\n" + res[3] if len(res) > 3 and os.environ.get("PDFM_DEBUG") else ""))

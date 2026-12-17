@@ -54,6 +54,8 @@ class Source:
             if not self.doc.authenticate(password):
                 raise WrongPassword(name)
             self.user_password = True
+        if not self.doc.page_count:
+            raise ValueError("В документе нет листов.")
         # «защищён от изменений»: зашифрован, но открывается без пароля
         self.restricted = bool(self.encryption) and not self.user_password
         self.signed = False
@@ -105,7 +107,7 @@ class DocModel:
         self.objs: dict[str, list[dict]] = {}  # page id -> [obj]
         self._hist: list[str] = []
         self._hi = -1
-        self._saved_at = 0
+        self._saved_snapshot: str | None = None
         self._initial: str = ""
         self.listeners = []
 
@@ -232,12 +234,12 @@ class DocModel:
     def _snap(self) -> str:
         return json.dumps({"pages": self.pages, "objs": self.objs}, ensure_ascii=False)
 
-    def reset_history(self) -> None:
+    def reset_history(self, *, saved: bool = True) -> None:
         s = self._snap()
         self._hist = [s]
         self._hi = 0
-        self._saved_at = 0
-        self._initial = s
+        self._saved_snapshot = s if saved else None
+        self._initial = s if saved else ""
 
     def commit(self) -> None:
         s = self._snap()
@@ -250,7 +252,6 @@ class DocModel:
             drop = len(self._hist) - 300
             self._hist = self._hist[drop:]
             self._hi -= drop
-            self._saved_at -= drop
         self._notify()
 
     def _load(self, s: str) -> None:
@@ -282,10 +283,14 @@ class DocModel:
 
     @property
     def dirty(self) -> bool:
-        return self._hi != self._saved_at or self.main is None
+        return self.main is None or self.history_snapshot() != self._saved_snapshot
 
-    def mark_saved(self) -> None:
-        self._saved_at = self._hi
+    def history_snapshot(self) -> str:
+        # После отмены и новой правки тот же индекс указывает на другое состояние.
+        return self._hist[self._hi] if self._hist else ""
+
+    def mark_saved(self, snapshot: str | None = None) -> None:
+        self._saved_snapshot = self.history_snapshot() if snapshot is None else snapshot
         self._notify()
 
     def is_pristine(self) -> bool:

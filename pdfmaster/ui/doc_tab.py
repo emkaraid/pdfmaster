@@ -131,7 +131,7 @@ class DocTab(QWidget):
         self._picked: str | None = None
         self._search = {"query": "", "results": {}, "flat": [], "i": -1}
         self._restricted_ok = False
-        self._saving = False
+        self._saving = self._printing = False
         self._register_sources()
 
         root = QVBoxLayout(self)
@@ -433,9 +433,6 @@ class DocTab(QWidget):
             lib.blockSignals(True)
             lib.clearSelection()
             lib.blockSignals(False)
-        # что делать в режиме — подсказывает строка внизу окна; всплывает только то, чего там нет
-        if mode == "stamp" and not self.library.items():
-            self.toast("Загрузите скан печати или нарисуйте подпись в панели справа")
         self.update_props()
         self.stateChanged.emit()
 
@@ -835,6 +832,7 @@ class DocTab(QWidget):
         self.searchbar.edit.selectAll()
 
     def close_search(self) -> None:
+        self.service.cancel(("search", id(self)))
         self.searchbar.hide()
         self._search = {"query": "", "results": {}, "flat": [], "i": -1}
         self.view.show_search({}, None)
@@ -845,6 +843,7 @@ class DocTab(QWidget):
             self.close_search()
             return
         prev = self._search.get("flat", [])[self._search.get("i", -1)] if keep_pos and self._search.get("flat") else None
+        self.service.cancel(("search", id(self)))
         self._search["query"] = query
         items = []
         for ref in self.model.pages:
@@ -937,7 +936,7 @@ class DocTab(QWidget):
 
         self._save_to(path, done_cb=after, as_new=True)
 
-    def _save_to(self, path: str, page_ids=None, done_cb=None, as_new=False, quiet=False, extra=None) -> None:
+    def _save_to(self, path: str, page_ids=None, done_cb=None, as_new=False, quiet=False, extra=None, report_info=False) -> None:
         if self._saving:
             return
         opts = {"compress": self.ctx.compress_mode(),
@@ -945,27 +944,33 @@ class DocTab(QWidget):
         if extra:
             opts.update(extra)
             opts["compress"] = "none"
-        if page_ids is not None:
+        if page_ids is not None or opts.get("optimize"):
             opts["pristine"] = False
+            if os.path.exists(path) and self.model.path and os.path.exists(self.model.path):
+                if os.path.samefile(path, self.model.path):
+                    QMessageBox.warning(self, "Сохранение копии", "Выберите другое имя, чтобы сохранить исходный файл.")
+                    if done_cb:
+                        done_cb(False)
+                    return
         self._saving = True
-        prog = QProgressDialog("Сохраняю…", None, 0, 0, self)
+        scans = opts.get("optimize", {}).get("phone_scans")
+        progress = "Сжимаю сканы в JPEG 2000…" if scans else "Сохраняю…"
+        prog = QProgressDialog(progress, None, 0, 0, self)
         prog.setWindowTitle("Сохранение")
         prog.setWindowModality(Qt.WindowModal)
         prog.setMinimumDuration(400)
         prog.setCancelButton(None)
+        prog.setValue(0)
         state = self.model.job_state()
-        saved_index = self.model._hi
+        saved_snapshot = self.model.history_snapshot()
         aids = list(self.model.assets)
 
         def done(res):
             self._saving = False
             prog.close()
-            if page_ids is None:
-                if self.model._hi == saved_index:
-                    self.model.mark_saved()
-                else:  # пока сохраняли, успели изменить — помечаем нужную точку истории
-                    self.model._saved_at = saved_index
-                    self.titleChanged.emit()
+            prog.deleteLater()
+            if page_ids is None and not opts.get("optimize"):
+                self.model.mark_saved(saved_snapshot)
             info = res[2]
             if not quiet:
                 kb = info["size"] / 1024
@@ -973,11 +978,15 @@ class DocTab(QWidget):
                            f"{kb / 1024:.1f} МБ" if kb > 1024 else f"Сохранено: {os.path.basename(path)} — "
                            f"{info['pages']} л., {kb:.0f} КБ")
             if done_cb:
-                done_cb(True)
+                if report_info:
+                    done_cb(True, info)
+                else:
+                    done_cb(True)
 
         def fail(msg):
             self._saving = False
             prog.close()
+            prog.deleteLater()
             QMessageBox.critical(self, "Не получилось сохранить",
                                  f"Файл не изменён.\n\n{msg}")
             if done_cb:
@@ -992,7 +1001,10 @@ class DocTab(QWidget):
         if self.view.editing is not None:
             self.view.finish_edit(True)
         dlg = OptimizeDialog(self, self)
-        if not dlg.exec():
+        accepted = dlg.exec()
+        options = dlg.options()
+        dlg.deleteLater()
+        if not accepted or not self._confirm_restrictions():
             return
         base = os.path.splitext(self.model.name)[0]
         start = os.path.join(os.path.dirname(self.model.path or os.path.join(self.ctx.last_dir(), "x")),
@@ -1004,16 +1016,20 @@ class DocTab(QWidget):
             path += ".pdf"
         before = len(self.model.main_source.data)
 
-        def report(ok):
+        def report(ok, info=None):
             if not ok:
                 return
-            after = os.path.getsize(path)
+            after = info["size"]
+            note = ""
+            if "scans" in info:
+                note = (f"\n\nСжато изображений — {info['scans']}." if info["scans"] else
+                        "\n\nНет подходящих JPEG или пересжатие не уменьшило их размер.")
             d = 100 * (1 - after / max(1, before))
             QMessageBox.information(self, "Оптимизация", f"Готово: {os.path.basename(path)}\n\n"
                                     f"Было: {fmt_size(before)}\nСтало: {fmt_size(after)} "
-                                    f"({'−' if d >= 0 else '+'}{abs(d):.0f} %)")
+                                    f"({'−' if d >= 0 else '+'}{abs(d):.0f} %){note}")
 
-        self._save_to(path, done_cb=report, as_new=True, quiet=True, extra={"optimize": dlg.options()})
+        self._save_to(path, done_cb=report, report_info=True, as_new=True, quiet=True, extra={"optimize": options})
 
     def extract(self, pids) -> None:
         if not pids:
@@ -1044,24 +1060,25 @@ class DocTab(QWidget):
         if existing and QMessageBox.question(self, "Разделить", f"Файлы уже существуют ({len(existing)}), "
                                              "заменить?") != QMessageBox.Yes:
             return
-        left = [len(parts)]
-
-        def one_done(ok):
-            left[0] -= 1
-            if left[0] == 0:
-                self.toast(f"Готово: {len(parts)} файл(ов) в папке «{os.path.basename(folder)}»")
 
         def run(k=0):
             if k >= len(parts):
+                self.toast(f"Готово файлов — {len(parts)}. Папка «{os.path.basename(folder)}»")
                 return
             p = parts[k]
             self._save_to(os.path.join(folder, ops.part_name(base, p)),
                           page_ids=[self.model.pages[i]["id"] for i in p],
-                          done_cb=lambda ok, k=k: (one_done(ok), run(k + 1)), quiet=True)
+                          done_cb=lambda ok: run(k + 1) if ok else None, quiet=True)
 
         run(0)
 
     def can_close(self) -> bool:
+        if self._printing:
+            self.toast("Дождитесь окончания подготовки к печати")
+            return False
+        if self._saving:
+            self.toast("Дождитесь окончания сохранения")
+            return False
         if self.view.editing is not None:
             self.view.finish_edit(True)
         if not self.model.dirty:
@@ -1094,5 +1111,5 @@ class DocTab(QWidget):
                 loop.exec()
             elif not loop_done:
                 return False  # отменили диалог «Сохранить как»
-            return bool(result and result[0])
+            return bool(result and result[0] and not self.model.dirty)
         return False

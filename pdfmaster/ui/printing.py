@@ -28,6 +28,8 @@ IS_WIN = sys.platform.startswith("win")
 
 
 def print_document(tab) -> None:
+    if tab._printing:
+        return
     if tab.view.editing is not None:
         tab.view.finish_edit(True)
     n = len(tab.model.pages)
@@ -59,14 +61,30 @@ def print_document(tab) -> None:
     prog.setWindowTitle("Печать")
     prog.setWindowModality(Qt.WindowModal)
     prog.setMinimumDuration(300)
+    tab._printing = True
+    prog.setValue(0)
+
+    def cleanup():
+        tab._printing = False
+        prog.close()
+        prog.deleteLater()
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
     def built(res):
         try:
+            if prog.wasCanceled():
+                return
             if to_file:   # «Сохранить как PDF» в системном окне печати
                 shutil.copyfile(tmp, printer.outputFileName())
             elif use_lp:
                 prog.setLabelText("Отправляю на принтер…")
                 QApplication.processEvents()
+                if prog.wasCanceled():
+                    return
+                prog.setCancelButton(None)
                 send_to_printer(printer, tmp, tab.model.name)
                 tab.toast(f"Отправлено на печать: {printer.printerName().replace('_', ' ')}")
             else:
@@ -74,18 +92,17 @@ def print_document(tab) -> None:
         except Exception as e:
             QMessageBox.critical(tab, "Печать", f"Не получилось напечатать:\n{e}")
         finally:
-            prog.close()
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            cleanup()
 
     def failed(msg):
-        prog.close()
-        QMessageBox.critical(tab, "Печать", f"Не получилось подготовить документ:\n{msg}")
+        canceled = prog.wasCanceled()
+        cleanup()
+        if not canceled:
+            QMessageBox.critical(tab, "Печать", f"Не получилось подготовить документ:\n{msg}")
 
     sids = sorted({r["src"] for r in tab.model.pages} | {tab.model.main})
-    tab.service.submit("save", (tab.model.job_state(), tmp, {}, pids), sids=sids, aids=list(tab.model.assets),
+    options = {} if to_file else {"print_temp": True}
+    tab.service.submit("save", (tab.model.job_state(), tmp, options, pids), sids=sids, aids=list(tab.model.assets),
                        priority=-100, callback=built, errback=failed)
 
 
@@ -174,6 +191,7 @@ def _paint(printer: QPrinter, path: str, prog: QProgressDialog | None = None) ->
     gray = printer.colorMode() == QPrinter.GrayScale
     p = QPainter()
     if not p.begin(printer):
+        doc.close()
         QMessageBox.warning(None, "Печать", "Принтер недоступен.")
         return
     try:
@@ -183,6 +201,8 @@ def _paint(printer: QPrinter, path: str, prog: QProgressDialog | None = None) ->
                     break
                 prog.setValue(i + 1)
                 QApplication.processEvents()
+                if prog.wasCanceled():
+                    break
             if i:
                 printer.newPage()
             area = printer.pageLayout().paintRectPixels(printer.resolution())

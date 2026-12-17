@@ -296,7 +296,7 @@ class StampPanel(QWidget):
         lay.addWidget(b1)
         lay.addWidget(b2)
         lay.addSpacing(6)
-        lay.addWidget(_section("БИБЛИОТЕКА — кликните образец, затем место на листе"))
+        lay.addWidget(_section("БИБЛИОТЕКА"))
         self.lib = QListWidget()
         self.lib.setObjectName("stampLib")
         self.lib.setViewMode(QListWidget.IconMode)
@@ -306,7 +306,7 @@ class StampPanel(QWidget):
         self.lib.setMovement(QListWidget.Static)
         self.lib.setWordWrap(True)
         self.lib.setUniformItemSizes(True)
-        self.lib.setMinimumHeight(250)
+        self.lib.setMinimumHeight(150)
         self.lib.setSpacing(2)
         self.lib.setCursor(Qt.PointingHandCursor)
         self.lib.itemSelectionChanged.connect(self._sel)
@@ -316,7 +316,8 @@ class StampPanel(QWidget):
         self.empty = _hint("Пока пусто. Загрузите скан подписи или печати (лучше на светлом фоне) "
                            "или нарисуйте подпись.")
         lay.addWidget(self.empty)
-        lay.addWidget(_hint("Правый клик по образцу — повернуть, переименовать, убрать."))
+        self.manage = _hint("Правый клик по образцу — повернуть, переименовать, убрать.")
+        lay.addWidget(self.manage)
         er = QHBoxLayout()
         ex = QPushButton("Экспорт…")
         ex.setToolTip("Сохранить все подписи и печати в один файл — например, для другого компьютера")
@@ -324,6 +325,7 @@ class StampPanel(QWidget):
         im = QPushButton("Импорт…")
         im.setToolTip("Добавить подписи и печати из файла экспорта")
         im.clicked.connect(self.importLib.emit)
+        self.export_button = ex
         er.addWidget(ex)
         er.addWidget(im)
         lay.addLayout(er)
@@ -355,6 +357,7 @@ class StampPanel(QWidget):
         r2.addWidget(dl)
         ol.addLayout(r2)
         lay.addWidget(self.obj_box)
+        lay.addStretch(1)
         self.obj_box.setVisible(False)
         self._items: list[dict] = []
 
@@ -374,6 +377,9 @@ class StampPanel(QWidget):
                 li.setSelected(True)
         self.lib.blockSignals(False)
         self.empty.setVisible(not items)
+        self.lib.setVisible(bool(items))
+        self.export_button.setEnabled(bool(items))
+        self.manage.setVisible(bool(items))
 
     def _sel(self) -> None:
         its = self.lib.selectedItems()
@@ -420,6 +426,7 @@ class PagesPanel(QWidget):
             b.clicked.connect(lambda _=False, k=key: self.action.emit(k))
             lay.addWidget(b)
 
+        lay.setSpacing(5)
         for key, ic, text, tip in (
                 ("rot", "rotate", "Повернуть по часовой", "Повернуть выбранные листы (или текущий)"),
                 ("rotl", "rotateleft", "Повернуть против часовой", ""),

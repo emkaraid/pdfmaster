@@ -5,6 +5,8 @@ import re
 
 import pymupdf as fitz
 
+from . import phone_scans
+
 PRESETS = {
     "print": {"label": "Высокое качество (печать)", "dpi": 300, "threshold": 450, "quality": 90},
     "standard": {"label": "Стандарт", "dpi": 200, "threshold": 300, "quality": 80},
@@ -53,13 +55,6 @@ def space_audit(doc: fitz.Document, file_size: int | None = None) -> dict:
             content_xrefs.update(page.get_contents())
         except Exception:
             pass
-    font_files = set()
-    for page in doc:
-        try:
-            for f in page.get_fonts(full=True):
-                font_files.add(f[0])
-        except Exception:
-            pass
     total_streams = 0
     for xref in range(1, doc.xref_length()):
         try:
@@ -79,21 +74,23 @@ def space_audit(doc: fitz.Document, file_size: int | None = None) -> dict:
     return sizes
 
 
-def apply(doc: fitz.Document, opts: dict) -> None:
+def apply(doc: fitz.Document, opts: dict) -> dict:
     """Применяет оптимизацию к открытому документу (до сохранения)."""
     o = {**DEFAULT, **(opts or {})}
+    if o.get("phone_scans"):
+        return {"scans": phone_scans.compress_scans(doc)}
     if o.get("flatten"):
         try:
             doc.bake(annots=True, widgets=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Не удалось впечатать пометки. {exc}") from exc
     if o.get("remove_annots"):
         for page in doc:
             for a in list(page.annots() or []):
                 try:
                     page.delete_annot(a)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    raise RuntimeError(f"Не удалось удалить пометки. {exc}") from exc
     try:
         doc.scrub(attached_files=bool(o.get("remove_attachments")), clean_pages=False,
                   embedded_files=bool(o.get("remove_attachments")), hidden_text=bool(o.get("remove_hidden_text")),
@@ -101,8 +98,8 @@ def apply(doc: fitz.Document, opts: dict) -> None:
                   redactions=False, remove_links=bool(o.get("remove_links")), reset_fields=False,
                   reset_responses=False, thumbnails=bool(o.get("remove_thumbnails")),
                   xml_metadata=bool(o.get("remove_metadata")))
-    except Exception:
-        pass
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось очистить документ. {exc}") from exc
     if o.get("images"):
         thr = max(int(o["threshold"]), int(o["dpi"]) + 1)
         try:
@@ -110,17 +107,20 @@ def apply(doc: fitz.Document, opts: dict) -> None:
                                quality=int(o["quality"]), lossy=True, lossless=True,
                                bitonal=bool(o.get("bitonal")), color=True, gray=True,
                                set_to_gray=bool(o.get("to_gray")))
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Не удалось обработать изображения. {exc}") from exc
     if o.get("subset_fonts"):
         try:
             doc.subset_fonts()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Не удалось обработать шрифты. {exc}") from exc
+    return {}
 
 
 def save_kwargs(opts: dict) -> dict:
     o = {**DEFAULT, **(opts or {})}
+    if o.get("phone_scans"):
+        return dict(garbage=3, deflate=True)
     kw = dict(garbage=4 if o.get("clean") else 3, deflate=True, deflate_images=True, deflate_fonts=True,
               use_objstms=1 if o.get("clean") else 0)
     if o.get("clean"):
