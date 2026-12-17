@@ -1,9 +1,11 @@
 """Номер версии — из pdfmaster/resources/VERSION (его же читают сборка и установщики)."""
 import os
+from functools import lru_cache
 
 from .core.fonts import resource_dir
 
 
+@lru_cache(maxsize=1)
 def version() -> str:
     try:
         with open(os.path.join(resource_dir(), "VERSION"), encoding="utf-8") as f:

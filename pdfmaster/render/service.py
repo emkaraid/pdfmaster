@@ -115,11 +115,11 @@ class RenderService(QObject):
     # ------------------------------------------------------------ задачи
 
     def submit(self, msg_kind: str, args: tuple, sids=(), aids=(), priority: float = 0.0,
-               key=None, callback=None, errback=None, dedicated: bool = False) -> int:
+               key=None, callback=None, errback=None, dedicated: bool = False, progress=None) -> int:
         """Ставит задачу. Меньше priority — раньше. Возвращает rid."""
         rid = next(self._ids)
         job = {"rid": rid, "kind": msg_kind, "args": args, "sids": tuple(sids), "aids": tuple(aids),
-               "key": key, "alive": True}
+               "key": key, "alive": True, "progress": progress}
         if key is not None:
             old = self._by_key.get(key)
             if old is not None and old["alive"]:
@@ -192,6 +192,11 @@ class RenderService(QObject):
     def _on_arrived(self, idx: int, res) -> None:
         p = next((x for x in self._procs if x.idx == idx), None)
         if self._stopping or p is None:
+            return
+        if res[0] == "progress":
+            job = p.busy
+            if job and job["rid"] == res[1] and res[1] in self._cbs and job["progress"]:
+                job["progress"](*res[2:])
             return
         if res[0] == "dead":
             job = p.busy

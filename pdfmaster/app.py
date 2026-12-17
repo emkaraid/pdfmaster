@@ -58,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     tr = QTranslator(app)
     if tr.load("qtbase_ru", resource_dir()) or tr.load("qtbase_ru", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
         app.installTranslator(tr)
+    from .version import version
+    app.setApplicationVersion(version())
     app.setApplicationName(APP_TITLE)
     app.setApplicationDisplayName(APP_TITLE)
     app.setOrganizationName("PDFMaster")

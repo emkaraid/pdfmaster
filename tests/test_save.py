@@ -194,7 +194,12 @@ def test_phone_scans_rotated_72dpi(tmp_path):
 
     m = DocModel.open(str(source))
     target = tmp_path / "compressed.pdf"
-    info = saver.save(m.sources, m.job_state(), m.assets, str(target), {"optimize": {"phone_scans": True}})
+    from pdfmaster.core.phone_scans import scan_pages
+    assert scan_pages(m.main_source.doc, [0, 0]) == 2
+    progress = []
+    info = saver.save(m.sources, m.job_state(), m.assets, str(target), {"optimize": {"phone_scans": True}},
+                      progress=lambda i, total: progress.append((i, total)))
+    assert progress == [(1, 1)]
     assert info["scans"] == 1
     assert target.stat().st_size < source.stat().st_size
     with fitz.open(target) as doc:

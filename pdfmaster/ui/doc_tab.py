@@ -140,6 +140,8 @@ class DocTab(QWidget):
         self.banners = QVBoxLayout()
         self.banners.setSpacing(0)
         root.addLayout(self.banners)
+        self._refresh_search = QTimer(self, singleShot=True, interval=300)
+        self._refresh_search.timeout.connect(lambda: self.search(self._search["query"], keep_pos=True))
         self.searchbar = SearchBar(self)
         self.searchbar.hide()
         root.addWidget(self.searchbar)
@@ -389,7 +391,7 @@ class DocTab(QWidget):
             self.thumbs.refresh()
             self.organizer.grid.refresh()
         if self._search["query"] and not quiet:
-            QTimer.singleShot(300, lambda: self.search(self._search["query"], keep_pos=True))
+            self._refresh_search.start()
         self.update_props()
         self.titleChanged.emit()
         self.stateChanged.emit()
@@ -559,9 +561,16 @@ class DocTab(QWidget):
         self.after_change(structure=True)
         self.toast(f"Удалено листов: {len(pids)}. Отменить — ⌘Z")
 
+    def _insert_position(self):
+        if self.organizer_shown():
+            pids = self.organizer.grid.selected_pids()
+            if pids:
+                return max(self.model.page_index(pid) for pid in pids) + 1
+        return self.view.current_page() + 1
+
     def insert_blank(self, at: int | None = None) -> None:
         if at is None:
-            at = self.view.current_page() + 1
+            at = self._insert_position()
         like = self.model.pages[max(0, min(at - 1, len(self.model.pages) - 1))]["id"] if self.model.pages else None
         pid = self.model.insert_blank(at, like_pid=like)
         self._register_sources()
@@ -570,7 +579,7 @@ class DocTab(QWidget):
 
     def insert_files_dialog(self, at: int | None = None) -> None:
         if at is None:
-            at = self.view.current_page() + 1
+            at = self._insert_position()
         paths, _ = QFileDialog.getOpenFileNames(self, "Вставить PDF или картинки", self.ctx.last_dir(), OPEN_FILTER)
         if paths:
             self.ctx.set_last_dir(paths[0])
@@ -827,18 +836,24 @@ class DocTab(QWidget):
     # ------------------------------------------------------------ поиск
 
     def open_search(self) -> None:
+        if self.organizer_shown():
+            self.ctx.request_organizer(False)
         self.searchbar.show()
         self.searchbar.edit.setFocus()
         self.searchbar.edit.selectAll()
 
     def close_search(self) -> None:
         self.service.cancel(("search", id(self)))
+        self._refresh_search.stop()
+        self.searchbar.count.clear()
+        self.searchbar._last = ""
         self.searchbar.hide()
         self._search = {"query": "", "results": {}, "flat": [], "i": -1}
         self.view.show_search({}, None)
         self.view.setFocus()
 
     def search(self, query: str, keep_pos: bool = False) -> None:
+        self._refresh_search.stop()
         if not query:
             self.close_search()
             return
@@ -958,9 +973,16 @@ class DocTab(QWidget):
         prog = QProgressDialog(progress, None, 0, 0, self)
         prog.setWindowTitle("Сохранение")
         prog.setWindowModality(Qt.WindowModal)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
         prog.setMinimumDuration(400)
         prog.setCancelButton(None)
         prog.setValue(0)
+        def show_progress(pos, total):
+            prog.setRange(0, total)
+            prog.setLabelText(f"Сжимаю скан {pos} из {total}…")
+            prog.setValue(pos - 1)
+
         state = self.model.job_state()
         saved_snapshot = self.model.history_snapshot()
         aids = list(self.model.assets)
@@ -994,40 +1016,34 @@ class DocTab(QWidget):
 
         sids = sorted({r["src"] for r in self.model.pages} | {self.model.main})
         self.service.submit("save", (state, path, opts, page_ids), sids=sids, aids=aids, priority=-100,
-                            callback=done, errback=fail)
+                            callback=done, errback=fail, progress=show_progress)
 
     def optimize_dialog(self) -> None:
-        from .optimize_dialog import OptimizeDialog, fmt_size
+        from .optimize_dialog import OptimizeDialog, show_result
         if self.view.editing is not None:
             self.view.finish_edit(True)
         dlg = OptimizeDialog(self, self)
         accepted = dlg.exec()
         options = dlg.options()
+        suggest_scans = bool(dlg.scan_count)
+        before = dlg.original_size
         dlg.deleteLater()
         if not accepted or not self._confirm_restrictions():
             return
         base = os.path.splitext(self.model.name)[0]
         start = os.path.join(os.path.dirname(self.model.path or os.path.join(self.ctx.last_dir(), "x")),
-                             f"{base}_оптимизированный.pdf")
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить оптимизированный PDF", start, PDF_FILTER)
+                             f"{base} — сжато.pdf")
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить сжатую копию", start, PDF_FILTER)
         if not path:
             return
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
-        before = len(self.model.main_source.data)
 
         def report(ok, info=None):
             if not ok:
                 return
-            after = info["size"]
-            note = ""
-            if "scans" in info:
-                note = (f"\n\nСжато изображений — {info['scans']}." if info["scans"] else
-                        "\n\nНет подходящих JPEG или пересжатие не уменьшило их размер.")
-            d = 100 * (1 - after / max(1, before))
-            QMessageBox.information(self, "Оптимизация", f"Готово: {os.path.basename(path)}\n\n"
-                                    f"Было: {fmt_size(before)}\nСтало: {fmt_size(after)} "
-                                    f"({'−' if d >= 0 else '+'}{abs(d):.0f} %){note}")
+            if show_result(self, path, before, info, suggest_scans):
+                self.window().open_paths([path])
 
         self._save_to(path, done_cb=report, report_info=True, as_new=True, quiet=True, extra={"optimize": options})
 

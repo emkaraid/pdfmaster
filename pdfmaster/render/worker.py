@@ -87,7 +87,7 @@ class Worker:
 
     # ------------------------------------------------------------------ commands
 
-    def handle(self, msg):
+    def handle(self, msg, progress=None):
         kind = msg[0]
         if kind == "release":
             _, sids, aids = msg
@@ -143,7 +143,7 @@ class Worker:
             return ("search", rid, res)
         if kind == "save":
             _, rid, state, path, options, page_ids = msg
-            info = saver.save(self.sources, state, self.assets, path, options, page_ids=page_ids)
+            info = saver.save(self.sources, state, self.assets, path, options, page_ids=page_ids, progress=progress)
             return ("saved", rid, info)
         if kind == "scale":
             _, rid, sid, idx = msg
@@ -157,6 +157,11 @@ class Worker:
             page = self.sources[sid].doc[idx]
             vps = [{"rect": list(v["rect"]), "scale": v["scale"]} for v in viewports(page)]
             return ("snap", rid, snap_points(page), vps)
+        if kind == "profile":
+            from ..core.phone_scans import scan_pages
+            _, rid, groups = msg
+            return ("profile", rid, sum(scan_pages(self.sources[sid].doc, indices)
+                                        for sid, indices in groups.items()))
         if kind == "audit":
             _, rid, sid = msg
             from ..core.optimize import space_audit
@@ -177,7 +182,7 @@ def worker_main(conn) -> None:
         if msg is None:
             break
         try:
-            res = w.handle(msg)
+            res = w.handle(msg, lambda pos, total, job=msg: conn.send(("progress", job[1], pos, total)))
         except Exception as e:  # отдаём ошибку вызывающему
             rid = msg[1] if len(msg) > 1 and isinstance(msg[1], int) else -1
             res = ("error", rid, f"{e}", traceback.format_exc())

@@ -6,7 +6,7 @@ import sys
 
 from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QPalette, QPixmap
-from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
                                QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QStackedWidget,
                                QTabBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
@@ -32,9 +32,16 @@ MODE_HINTS = {
                                    "кружок сверху — поворот.")),
     "measure": ("Линейка", ("Кликните в начало и конец. Для ломаной и площади — несколько кликов, "
                             "двойной клик — готово. ⇧ — угол кратно 15°.")),
-    "organize": ("Листы", ("Перетаскивайте листы; наведите на лист — повернуть или удалить; «+» между "
-                           "листами — вставить; файлы из Finder можно бросить сюда; двойной клик — открыть лист.")),
+    "organize": ("Листы", ("Перетаскивайте листы мышью. Наведите на лист для поворота или удаления. "
+                           "Двойной клик открывает лист.")),
 }
+
+
+class HintLabel(QLabel):
+    """Длинная подсказка доступна целиком при наведении."""
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(self.toolTip(), Qt.ElideRight, self.width()))
 
 
 class AppContext(QObject):
@@ -180,7 +187,14 @@ class EmptyState(QWidget):
                      "Всё работает на этом Mac, файлы никуда не отправляются.")
         sub.setObjectName("welcomeSub")
         sub.setWordWrap(True)
-        tt.addWidget(t)
+        line = QHBoxLayout()
+        line.addWidget(t)
+        line.addSpacing(10)
+        number = QLabel(f"Версия {version()}")
+        number.setProperty("role", "hint")
+        line.addWidget(number)
+        line.addStretch()
+        tt.addLayout(line)
         tt.addWidget(sub)
         head.addLayout(tt, 1)
         lay.addLayout(head)
@@ -196,6 +210,7 @@ class EmptyState(QWidget):
         m = QPushButton(icons.icon("merge"), "  Объединить файлы…")
         m.setCursor(Qt.PointingHandCursor)
         m.clicked.connect(win.merge_dialog)
+        btns.setSpacing(10)
         btns.addWidget(b)
         btns.addWidget(m)
         btns.addStretch(1)
@@ -307,8 +322,8 @@ class MainWindow(QMainWindow):
         self.a_extract = A("Извлечь выбранные листы…", lambda: t() and t().extract(t().target_pids_any()), None,
                            "extract")
         self.a_split = A("Разделить документ…", lambda: t() and t().split_doc(), None, "split")
-        self.a_optimize = A("Оптимизировать PDF…", lambda: t() and t().optimize_dialog(), QKeySequence("Alt+Ctrl+O"),
-                            "optimize", "Уменьшить размер: картинки, шрифты, лишние данные (как в Acrobat)")
+        self.a_optimize = A("Сжать PDF…", lambda: t() and t().optimize_dialog(), QKeySequence("Alt+Ctrl+O"),
+                            "optimize", "Сжать PDF и сохранить отдельную копию (⌥⌘O)")
         self.a_print = A("Печать…", self._print, QKeySequence.Print, "print", "Распечатать (⌘P)")
         self.a_updates = A("Проверить обновления…", self._check_updates, None)
         self.a_undo = A("Отменить", lambda: t() and t().undo(), QKeySequence.Undo, "undo", "Отменить (⌘Z)")
@@ -375,6 +390,7 @@ class MainWindow(QMainWindow):
             a.setCheckable(True)
             a.setChecked(self.ctx.compress_mode() == k)
             a.triggered.connect(lambda _=False, k=k: self.ctx.settings.setValue("compress", k))
+            a.triggered.connect(self._update_actions)
             self.compress_group.addAction(a)
             self.a_compress[k] = a
 
@@ -430,7 +446,13 @@ class MainWindow(QMainWindow):
         pm.addAction(self.a_split)
         h = mb.addMenu("Справка")
         h.addAction(self.a_updates)
-        h.addAction(self._act("О программе", self._about))
+        self.a_about = self._act("О PDFMaster", self._about)
+        self.a_about.setMenuRole(QAction.AboutRole)
+        h.addAction(self.a_about)
+        if sys.platform == "darwin":
+            info = self._act("Версия PDFMaster…", self._about)
+            info.setMenuRole(QAction.NoRole)
+            h.addAction(info)
 
     def _pill(self, *items) -> QFrame:
         """Группа маленьких кнопок в общей «таблетке» (масштаб, отмена/возврат)."""
@@ -503,7 +525,7 @@ class MainWindow(QMainWindow):
             w.setToolButtonStyle(Qt.ToolButtonIconOnly)
         for a, short in ((self.a_open, "Открыть"), (self.a_save, "Сохранить"), (self.a_organize, "Листы"), (self.a_modes["edit"], "Править"),
                          (self.a_modes["addtext"], "Текст"), (self.a_modes["erase"], "Стереть"),
-                         (self.a_modes["stamp"], "Подпись"), (self.a_optimize, "Оптимизировать"),
+                         (self.a_modes["stamp"], "Подпись"), (self.a_optimize, "Сжать PDF"),
                          (self.a_print, "Печать")):
             a.setIconText(short)
         self.toolbar = tb
@@ -519,8 +541,6 @@ class MainWindow(QMainWindow):
         self._toolbar_layout = layout
         for a in self._toolbar_buttons:
             compact = layout != "full"
-            if a is self.a_optimize:
-                a.setIconText("Сжать PDF" if compact else "Оптимизировать")
             icon_only = (layout == "small" or (compact and a in (self.a_open, self.a_save)))
             w = self.toolbar.widgetForAction(a)
             if w is not None:
@@ -539,7 +559,7 @@ class MainWindow(QMainWindow):
         ll.setSpacing(6)
         self.mode_name = QLabel("")
         self.mode_name.setObjectName("modeName")
-        self.mode_hint = QLabel("")
+        self.mode_hint = HintLabel("")
         self.mode_hint.setObjectName("modeHint")
         self.mode_hint.setMinimumWidth(10)
         self.mode_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -582,14 +602,15 @@ class MainWindow(QMainWindow):
         t = self.tab()
         if t is None:
             self.mode_name.hide()
+            self.mode_hint.setToolTip("")
             self.mode_hint.setText("")
             return
         key = "organize" if self.a_organize.isChecked() else self._current_mode()
         name, hint = MODE_HINTS.get(key, ("", ""))
         self.mode_name.setText(name)
         self.mode_name.setVisible(bool(name))
-        self.mode_hint.setText(hint)
         self.mode_hint.setToolTip(hint)
+        self.mode_hint.setText(self.mode_hint.fontMetrics().elidedText(hint, Qt.ElideRight, self.mode_hint.width()))
 
     # ------------------------------------------------------------ вкладки
 
@@ -606,6 +627,8 @@ class MainWindow(QMainWindow):
         t.stateChanged.connect(self._update_actions)
         t.toastRequested.connect(self.toast.show_msg)
         t.view.currentPageChanged.connect(lambda *_: self._update_page_box())
+        t.thumbs.setVisible(self.a_thumbs.isChecked())
+        t.side.setVisible(self.a_side.isChecked())
         i = self.tabs.addTab(t, model.name)
         # своя кнопка закрытия: крупнее стандартной, с подсветкой при наведении
         close = QToolButton()
@@ -646,8 +669,10 @@ class MainWindow(QMainWindow):
     def _tab_changed(self, i: int) -> None:
         t = self.tab()
         if t is None:
+            self.setWindowFilePath("")
             self.setWindowTitle(APP_TITLE)
             self.setWindowModified(False)
+            self.show_organizer(False)
             self.stack.setCurrentWidget(self.empty)
             self.empty.refresh()
         else:
@@ -787,7 +812,7 @@ class MainWindow(QMainWindow):
         self._org_on = on
         self.a_organize.setChecked(on)
         t = self.tab()
-        if t is not None:
+        if t is not None and t.organizer_shown() != on:
             t.show_organizer(on)
         self._update_actions()
         self._update_mode_hint()
@@ -799,6 +824,8 @@ class MainWindow(QMainWindow):
         if a and not a.isChecked():
             a.setChecked(True)
         t = self.tab()
+        if t is not None and mode in ("stamp", "measure", "addtext", "edit") and not self.a_side.isChecked():
+            self.a_side.trigger()
         if t is not None and t.mode != mode:
             t.set_mode(mode)
         self._update_mode_hint()
@@ -806,6 +833,9 @@ class MainWindow(QMainWindow):
     def _select_all(self) -> None:
         t = self.tab()
         if t is None:
+            return
+        if t.organizer_shown():
+            t.organizer.grid.selectAll()
             return
         if t.thumbs.hasFocus():
             t.thumbs.selectAll()
@@ -817,8 +847,12 @@ class MainWindow(QMainWindow):
         t = self.tab()
         if t is None:
             return
-        if not t.view.delete_selected() and t.thumbs.hasFocus():
+        if t.organizer_shown():
+            t.delete_pages(t.organizer.grid.selected_pids())
+        elif t.thumbs.hasFocus():
             t.delete_pages(t.thumbs.selected_pids())
+        else:
+            t.view.delete_selected()
 
     def _update_page_box(self) -> None:
         t = self.tab()
@@ -838,8 +872,13 @@ class MainWindow(QMainWindow):
                   self.a_fit_p, self.a_goto, self.a_rot, self.a_rotl, self.a_blank, self.a_insert, self.a_delpages,
                   self.a_delete, self.a_organize, *self.a_modes.values()):
             a.setEnabled(has)
+        self.a_selall.setText("Выделить все листы" if has and t.organizer_shown() else "Выделить весь текст листа")
+        viewing = has and not t.organizer_shown()
+        for a in (self.a_zoom_in, self.a_zoom_out, self.a_zoom_100, self.a_fit_w, self.a_fit_p, self.a_goto):
+            a.setEnabled(viewing)
+        self.zoom_lbl.setEnabled(viewing)
         if hasattr(self, "page_nav"):
-            self.page_nav.setVisible(has)
+            self.page_nav.setVisible(viewing)
         editing = has and t.view.editing is not None
         self.a_undo.setEnabled(has and (t.model.can_undo() or editing))
         self.a_redo.setEnabled(has and (t.model.can_redo() or editing))
@@ -889,14 +928,52 @@ class MainWindow(QMainWindow):
 
     def _about(self) -> None:
         import pymupdf
-        from PySide6 import __version__ as qtv
-        QMessageBox.about(self, "О программе",
-                          f"<b>{APP_TITLE}</b> {version()}<br>Просмотр и правка PDF. Работает без интернета "
-                          f"(в сеть — только по кнопке «Проверить обновления»).<br><br>"
-                          f"Движок: MuPDF {pymupdf.mupdf_version} (PyMuPDF {pymupdf.VersionBind}), "
-                          f"интерфейс: Qt {qtv}.<br>Шрифты: PT Serif/PT Sans (OFL), Liberation (OFL), "
-                          f"osifont (LGPL с исключением для шрифтов).<br>"
-                          f"Библиотека подписей: {Library().root}")
+        from PySide6.QtCore import qVersion
+        dlg = QDialog(self)
+        dlg.setWindowTitle("О PDFMaster")
+        dlg.setMinimumWidth(420)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+        top = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(QApplication.windowIcon().pixmap(48, 48))
+        top.addWidget(logo)
+        title = QLabel(f"PDFMaster   ·   Версия {version()}")
+        title.setProperty("role", "title")
+        title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        top.addWidget(title, 1)
+        layout.addLayout(top)
+        def label(text):
+            w = QLabel()
+            w.setTextFormat(Qt.PlainText)
+            w.setText(text)
+            w.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            w.setWordWrap(True)
+            layout.addWidget(w)
+        label("Файлы обрабатываются на этом компьютере. Подключение к GitHub нужно только для проверки и загрузки обновлений.")
+        if getattr(sys, "frozen", False):
+            path = sys.executable
+            if sys.platform == "darwin":
+                path = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+            label(f"Запущено из {path}")
+        label(f"Библиотека подписей — {self.ctx.library.root}")
+        label(f"MuPDF {pymupdf.mupdf_version} · PyMuPDF {pymupdf.VersionBind} · Qt {qVersion()}\n"
+              "PT Serif, PT Sans и Liberation (OFL), osifont (LGPL с исключением для шрифтов).")
+        row = QHBoxLayout()
+        check = QPushButton("Проверить обновления…")
+        check.clicked.connect(dlg.accept)
+        close = QPushButton("Закрыть")
+        close.setDefault(True)
+        close.clicked.connect(dlg.reject)
+        row.addWidget(check)
+        row.addStretch()
+        row.addWidget(close)
+        layout.addLayout(row)
+        check_now = dlg.exec()
+        dlg.deleteLater()
+        if check_now:
+            self._check_updates()
 
     def changeEvent(self, e) -> None:
         super().changeEvent(e)

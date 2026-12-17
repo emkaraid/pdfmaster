@@ -133,7 +133,7 @@ def write_atomic(path: str, writer) -> None:
 
 
 def save(sources: dict, state: dict, assets: dict, path: str, options: dict | None = None,
-         page_ids: list[str] | None = None) -> dict:
+         page_ids: list[str] | None = None, progress=None) -> dict:
     """Сохраняет документ в path. Возвращает сведения о результате."""
     options = options or {}
     main = sources[state["main"]]
@@ -163,7 +163,7 @@ def save(sources: dict, state: dict, assets: dict, path: str, options: dict | No
         details = {}
         if opt:
             from . import optimize
-            details = optimize.apply(doc, opt)
+            details = optimize.apply(doc, opt, progress)
             kw.update(optimize.save_kwargs(opt))
         write_atomic(path, lambda tmp: doc.save(tmp, **kw))
         n = doc.page_count

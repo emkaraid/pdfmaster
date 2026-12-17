@@ -74,11 +74,11 @@ def space_audit(doc: fitz.Document, file_size: int | None = None) -> dict:
     return sizes
 
 
-def apply(doc: fitz.Document, opts: dict) -> dict:
+def apply(doc: fitz.Document, opts: dict, progress=None) -> dict:
     """Применяет оптимизацию к открытому документу (до сохранения)."""
     o = {**DEFAULT, **(opts or {})}
     if o.get("phone_scans"):
-        return {"scans": phone_scans.compress_scans(doc)}
+        return {"scans": phone_scans.compress_scans(doc, progress)}
     if o.get("flatten"):
         try:
             doc.bake(annots=True, widgets=True)

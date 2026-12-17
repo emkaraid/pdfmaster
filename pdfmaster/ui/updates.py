@@ -58,6 +58,17 @@ def fetch_latest(timeout: float = 10.0) -> dict:
             "url": f"https://github.com/{REPO}/releases/latest/download/{name}", "name": name, "size": 0}
 
 
+def installed_mac_version():
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        return None
+    try:
+        with open("/Applications/PDFMaster.app/Contents/Resources/pdfmaster/resources/VERSION",
+                  encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
 class _Bridge(QObject):
     done = Signal(object, object)       # результат, ошибка
     progress = Signal(int, int)
@@ -92,6 +103,12 @@ class Updater:
             QMessageBox.warning(self.parent, "Обновления",
                                 f"Не удалось связаться с GitHub. Проверьте интернет.\n\n{err}")
             return
+        installed = installed_mac_version()
+        if installed and parse(installed) > parse(cur) and parse(installed) >= parse(info["version"]):
+            QMessageBox.information(self.parent, "Обновления",
+                                    f"Открыта версия {cur}. В «Программах» уже установлена {installed}.\n\n"
+                                    "Сохраните изменения, завершите PDFMaster через ⌘Q и откройте его из «Программ».")
+            return
         if not info["version"] or parse(info["version"]) <= parse(cur):
             QMessageBox.information(self.parent, "Обновления", f"У вас последняя версия ({cur}).")
             return
@@ -106,8 +123,11 @@ class Updater:
         notes = info["notes"].strip()
         if notes:
             box.setDetailedText(notes)
-        box.setInformativeText("Скачать установщик и открыть его? Документы перед этим лучше сохранить.")
-        ok = box.addButton("Скачать и установить", QMessageBox.AcceptRole)
+        box.setInformativeText(
+            "Сохраните документы. Когда откроется образ, завершите PDFMaster через ⌘Q и перетащите приложение "
+            "в «Программы» с заменой." if sys.platform == "darwin" else
+            "Сохраните документы. После загрузки откроется установщик. Завершите установку и снова откройте PDFMaster.")
+        ok = box.addButton("Скачать и открыть", QMessageBox.AcceptRole)
         box.addButton("Позже", QMessageBox.RejectRole)
         box.exec()
         if box.clickedButton() is ok:

@@ -442,7 +442,7 @@ class PagesPanel(QWidget):
         lay.addSpacing(14)
         lay.addWidget(_title("Документ"))
         btn("print", "print", "Печать…", "Распечатать документ со всеми правками, подписями и печатями (⌘P)")
-        btn("optimize", "optimize", "Оптимизировать PDF…", "Уменьшить размер файла: картинки, шрифты, лишние данные")
+        btn("optimize", "optimize", "Сжать PDF…", "Подобрать сжатие и сохранить копию")
         lay.addStretch(1)
 
     def set_info(self, n_sel: int, cur: int, total: int) -> None:

@@ -9,9 +9,10 @@ from PIL import Image, features
 LABEL = "Сканы с телефона"
 
 
-def _scans(doc: fitz.Document):
+def _scans(doc: fitz.Document, indices=None):
     seen = set()
-    for page in doc:
+    for idx in range(len(doc)) if indices is None else indices:
+        page = doc[idx]
         sheet = page.rect
         for item in page.get_images(full=True):
             xref, mask, width, height, bits, color, _, _, codec, _ = item
@@ -31,12 +32,20 @@ def _scans(doc: fitz.Document):
             yield xref, width, height
 
 
-def compress_scans(doc: fitz.Document) -> int:
+def scan_pages(doc: fitz.Document, indices) -> int:
+    """Число листов с подходящими сканами, включая повторные вставки."""
+    return sum(next(_scans(doc, [idx]), None) is not None for idx in indices)
+
+
+def compress_scans(doc: fitz.Document, progress=None) -> int:
     """Заменяет только те сканы, где JPEG 2000 даёт выигрыш в размере."""
     if not features.check("jpg_2000"):
         raise RuntimeError("Для сжатия сканов требуется Pillow с поддержкой JPEG 2000.")
     changed = 0
-    for xref, width, height in _scans(doc):
+    scans = list(_scans(doc))
+    for pos, (xref, width, height) in enumerate(scans, 1):
+        if progress:
+            progress(pos, len(scans))
         original = doc.xref_stream_raw(xref)
         with Image.open(io.BytesIO(original), formats=["JPEG"]) as image:
             if image.mode not in ("RGB", "L") or image.size != (width, height):

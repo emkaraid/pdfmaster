@@ -561,3 +561,102 @@ def test_update_rejects_truncated_file(ui, tmp_path, monkeypatch):
     assert pump(app, until=lambda: not updater.busy)
     assert warnings and "не полностью" in warnings[0]
     assert not list((tmp_path / "Downloads").iterdir())
+
+
+def test_about_menu_shows_version(ui):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QAction
+    from PySide6.QtWidgets import QLabel
+    from pdfmaster.version import version
+    app, _, win = ui
+    found = []
+
+    def inspect():
+        dialog = app.activeModalWidget()
+        if dialog:
+            found.extend(w.text() for w in dialog.findChildren(QLabel))
+            dialog.reject()
+
+    assert win.a_about.menuRole() == QAction.AboutRole
+    QTimer.singleShot(50, inspect)
+    win.a_about.trigger()
+    assert any("PDFMaster" in s and version() in s for s in found)
+
+
+def test_scan_profile_automatic_and_manual(ui, tmp_path):
+    import io
+    from PIL import Image
+    from pdfmaster.ui.optimize_dialog import OptimizeDialog
+    from pdfmaster.core import optimize
+    app, _, win = ui
+    jpg = io.BytesIO()
+    Image.new("RGB", (1600, 2300), "blue").save(jpg, "JPEG")
+    path = tmp_path / "scans.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=1600, height=2300)
+        page.insert_image(page.rect, stream=jpg.getvalue())
+        doc.save(path)
+    win.open_paths([str(path)])
+    tab = win.tab()
+    dlg = OptimizeDialog(tab, tab)
+    dlg.show()
+    assert pump(app, until=dlg.save_button.isEnabled)
+    assert dlg.scan_count == 1 and dlg.options() == {"phone_scans": True}
+    assert dlg.scroll.isHidden()
+    dlg.reject()
+    dlg = OptimizeDialog(tab, tab)
+    dlg.show()
+    dlg.preset.setCurrentIndex(dlg.preset.findData("print"))
+    assert pump(app, until=lambda: dlg.scan_count == 1)
+    assert dlg.options()["dpi"] == 300
+    dlg.more.click()
+    dlg.gray.click()
+    dlg.links.click()
+    assert dlg.preset.currentData() == "custom"
+    dlg.preset.setCurrentIndex(dlg.preset.findData("standard"))
+    assert dlg.options() == optimize.DEFAULT
+    dlg.reject()
+    win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_organizer_menu_selection_and_panels(ui, fx, tmp_path):
+    app, _, win = ui
+    win.set_mode("select")
+    if win.a_side.isChecked():
+        win.a_side.trigger()
+    tab, _ = open_copy(app, win, fx["pages"], tmp_path)
+    assert tab.side.isHidden()
+    win.set_mode("stamp")
+    assert win.a_side.isChecked() and not tab.side.isHidden()
+    win.show_organizer(True)
+    win.a_selall.trigger()
+    assert tab.organizer_shown()
+    assert len(tab.organizer.grid.selected_pids()) == len(tab.model.pages)
+    tab.organizer.grid.select_pids([tab.model.pages[1]["id"]])
+    win.show_organizer(True)
+    assert tab._insert_position() == 2
+    win.a_find.trigger()
+    assert not tab.organizer_shown() and not tab.searchbar.isHidden()
+    tab.close_search()
+    win.set_mode("select")
+    win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_savings_rounding():
+    from pdfmaster.ui.optimize_dialog import saving_summary
+    assert "почти" in saving_summary(695, 694)
+    assert "82 %" in saving_summary(72922690, 13021059)
+    assert "5,6" in saving_summary(72922690, 13021059)
+    assert "больше" in saving_summary(100, 160)
+
+
+def test_updater_already_installed(ui, monkeypatch):
+    from pdfmaster.ui import updates
+    _, _, win = ui
+    updater = updates.Updater(win)
+    monkeypatch.setattr(updates, "version", lambda: "1.2.3")
+    monkeypatch.setattr(updates, "installed_mac_version", lambda: "1.3.1")
+    notices = []
+    monkeypatch.setattr(updates.QMessageBox, "information", lambda *args: notices.append(args[-1]))
+    updater._checked({"version": "1.3.1"}, None)
+    assert "установлена 1.3.1" in notices[0] and "1.2.3" in notices[0]

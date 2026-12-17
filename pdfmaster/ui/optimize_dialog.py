@@ -1,8 +1,8 @@
-"""Диалог «Оптимизировать PDF» — как «Оптимизатор PDF» в Acrobat."""
+"""Сжатие копии PDF с автоматическим подбором профиля."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
+from PySide6.QtWidgets import (QPushButton, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
                                QFrame, QScrollArea, QWidget, QLabel, QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QHeaderView)
 
 from ..core import optimize as O
@@ -10,7 +10,7 @@ from ..core import optimize as O
 
 def fmt_size(n: int) -> str:
     if n >= 1024 * 1024:
-        return f"{n / 1024 / 1024:.1f} МБ"
+        return f"{n / 1024 / 1024:.1f} МБ".replace(".", ",")
     return f"{max(1, round(n / 1024))} КБ"
 
 
@@ -18,44 +18,50 @@ class OptimizeDialog(QDialog):
     def __init__(self, tab, parent=None):
         super().__init__(parent)
         self.tab = tab
-        self.setWindowTitle("Оптимизировать PDF")
-        lay = QHBoxLayout(self)
-        lay.setSpacing(20)
+        self.setWindowTitle("Сжать PDF")
         self.setObjectName("optimizeDialog")
-        # --- аудит
-        left = QVBoxLayout()
-        left.addWidget(QLabel("<b>Что занимает место</b>"))
-        self.audit = QTableWidget(0, 3)
-        self.audit.setHorizontalHeaderLabels(["Категория", "Размер", "%"])
-        self.audit.verticalHeader().setVisible(False)
-        self.audit.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.audit.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.audit.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.audit.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.audit.setSelectionMode(QTableWidget.NoSelection)
-        self.audit.setMinimumWidth(325)
-        self.audit.setShowGrid(False)
-        self.audit.setAlternatingRowColors(True)
-        self.audit.setFrameShape(QFrame.NoFrame)
-        self.audit.verticalHeader().setDefaultSectionSize(32)
-        self.audit.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        left.addWidget(self.audit, 1)
-        self.total = QLabel("Считаю…")
-        left.addWidget(self.total)
-        lay.addLayout(left, 1)
-        # --- настройки
-        right = QVBoxLayout()
+        self.setMinimumWidth(530)
+        right = QVBoxLayout(self)
+        right.setContentsMargins(22, 18, 22, 18)
+        right.setSpacing(12)
+        m = tab.model
+        title = QLabel()
+        title.setProperty("role", "title")
+        title.setTextFormat(Qt.PlainText)
+        title.setText(title.fontMetrics().elidedText(m.name, Qt.ElideMiddle, 370))
+        title.setToolTip(m.name)
+        right.addWidget(title)
+        self.original_size = len(m.main_source.data) if m.is_pristine() else None
+        size = f"Размер исходного файла — {fmt_size(self.original_size)}    ·    " if self.original_size else ""
+        right.addWidget(QLabel(f"{size}Листов — {len(m.pages)}"))
+        card = QFrame()
+        card.setObjectName("hintBox")
+        panel = QVBoxLayout(card)
+        panel.setContentsMargins(14, 14, 14, 14)
+        panel.setSpacing(10)
+        self.recommendation = QLabel("Подбираю режим для документа…")
+        self.recommendation.setWordWrap(True)
+        panel.addWidget(self.recommendation)
         row = QHBoxLayout()
-        row.addWidget(QLabel("<b>Профиль</b>"))
+        label = QLabel("Режим сжатия")
+        row.addWidget(label)
         self.preset = QComboBox()
+        label.setBuddy(self.preset)
+        self.preset.addItem(O.phone_scans.LABEL, "phone_scans")
         for k, v in O.PRESETS.items():
             self.preset.addItem(v["label"], k)
-        self.preset.addItem(O.phone_scans.LABEL, "phone_scans")
-        self.preset.addItem("Свой профиль", "custom")
+        self.preset.addItem("Свои настройки", "custom")
         self.preset.setCurrentIndex(self.preset.findData("standard"))
         row.addWidget(self.preset, 1)
-        right.addLayout(row)
-
+        panel.addLayout(row)
+        self.description = QLabel()
+        self.description.setWordWrap(True)
+        panel.addWidget(self.description)
+        right.addWidget(card)
+        self.more = QPushButton("Дополнительные настройки")
+        self.more.setAutoDefault(False)
+        self.more.setCheckable(True)
+        right.addWidget(self.more, 0, Qt.AlignLeft)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
@@ -100,7 +106,7 @@ class OptimizeDialog(QDialog):
         v2.addWidget(self.subset)
         controls.addWidget(g2)
 
-        g3 = QGroupBox("Удалить")
+        g3 = QGroupBox("Удалить из копии")
         v3 = QVBoxLayout(g3)
         self.js = QCheckBox("JavaScript и действия")
         self.js.setChecked(True)
@@ -110,58 +116,113 @@ class OptimizeDialog(QDialog):
         self.attach = QCheckBox("Вложенные файлы")
         self.annots = QCheckBox("Комментарии и пометки (аннотации)")
         self.links = QCheckBox("Ссылки")
-        self.flatten = QCheckBox("Впечатать комментарии и поля форм в лист (сгладить)")
+        self.flatten = QCheckBox("Сделать комментарии и поля форм частью страницы")
         self.hidden = QCheckBox("Невидимый текст (слой распознавания у сканов)")
-        for w in (self.js, self.thumbs, self.meta, self.attach, self.annots, self.links, self.flatten, self.hidden):
+        for w in (self.js, self.thumbs, self.meta, self.attach, self.annots, self.links, self.hidden):
             v3.addWidget(w)
         controls.addWidget(g3)
+        controls.addWidget(self.flatten)
+        self.annots.toggled.connect(lambda on: self.flatten.setChecked(False) if on else None)
+        self.flatten.toggled.connect(lambda on: self.annots.setChecked(False) if on else None)
         self.clean = QCheckBox("Удалить неиспользуемые объекты и уплотнить структуру файла")
         self.clean.setChecked(True)
         controls.addWidget(self.clean)
+        self.total = QLabel("Что занимает место в исходном файле")
+        controls.addWidget(self.total)
+        self.audit = QTableWidget(0, 3)
+        self.audit.setHorizontalHeaderLabels(["Категория", "Размер", "%"])
+        self.audit.verticalHeader().setVisible(False)
+        self.audit.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.audit.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.audit.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.audit.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.audit.setSelectionMode(QTableWidget.NoSelection)
+        self.audit.setMinimumWidth(325)
+        self.audit.setShowGrid(False)
+        self.audit.setAlternatingRowColors(True)
+        self.audit.setFrameShape(QFrame.NoFrame)
+        self.audit.verticalHeader().setDefaultSectionSize(32)
+        self.audit.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.audit.setMinimumHeight(155)
+        controls.addWidget(self.audit)
+        self.total.setVisible(bool(self.original_size))
+        self.audit.setVisible(bool(self.original_size))
         controls.addStretch()
         for control in (self.dpi, self.thr, self.quality, self.qlbl, self.bitonal, self.gray):
             self.images.toggled.connect(control.setEnabled)
-        self.scan_note = QFrame()
-        self.scan_note.setObjectName("hintBox")
-        scan = QVBoxLayout(self.scan_note)
-        scan.setContentsMargins(20, 20, 20, 20)
-        scan.setSpacing(10)
-        for header, text in (
-            ("Для фотографий документов", "Сжимаются крупные JPEG, занимающие почти весь лист. Подходит для CamScanner и других сканов с телефона."),
-            ("Что сохранится", "Цвет, поворот листов, распознанный текст, ссылки и пометки. Небольшие картинки останутся без изменений."),
-            ("Как уменьшится размер", "JPEG 2000 с потерями, до 2050 × 2930 пикселей с учётом ориентации. Если снимок станет больше, останется исходный.")):
-            title = QLabel(header)
-            title.setProperty("role", "title")
-            scan.addWidget(title)
-            label = QLabel(text)
-            label.setWordWrap(True)
-            scan.addWidget(label)
-            scan.addSpacing(6)
-        scan.addStretch()
-        right.addWidget(self.scan_note, 1)
-        warn = QLabel("Программа сохранит копию. Исходный файл останется без изменений.")
-        warn.setProperty("role", "hint")
+        self.scroll.hide()
+        self.scroll.setMinimumHeight(140)
+        self.more.toggled.connect(self._details)
+        warn = QLabel("Сохраним отдельную копию. Исходный файл останется без изменений.")
         warn.setWordWrap(True)
         right.addWidget(warn)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Ok).setText("Сохранить копию…")
-        bb.button(QDialogButtonBox.Ok).setProperty("primary", True)
+        self.save_button = bb.button(QDialogButtonBox.Ok)
+        self.save_button.setText("Сжать и сохранить копию…")
+        self.save_button.setProperty("primary", True)
+        self.save_button.setDefault(True)
+        self.save_button.setEnabled(False)
         bb.button(QDialogButtonBox.Cancel).setText("Отмена")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         right.addWidget(bb)
-        lay.addLayout(right, 6)
-        lay.setStretch(0, 5)
-
-        self.preset.currentIndexChanged.connect(self._apply_preset)
-        for w in (self.dpi, self.thr):
-            w.valueChanged.connect(self._custom)
-        self.quality.valueChanged.connect(self._custom)
-        self.images.toggled.connect(self._custom)
-        self._loading = False
+        self.resize(540, 340)
+        self._manual = self._loading = self._auditing = False
         self._apply_preset()
-        self.resize(960, min(675, max(430, self.screen().availableGeometry().height() - 90)))
-        self._request_audit()
+        self.preset.currentIndexChanged.connect(self._selected)
+        self.preset.activated.connect(self._selected)
+        for w in (self.dpi, self.thr, self.quality):
+            w.valueChanged.connect(self._custom)
+        for w in self.scroll.findChildren(QCheckBox):
+            w.toggled.connect(self._custom)
+        self.scan_count = None
+        self._detect()
+
+    def _details(self, on):
+        self.scroll.setVisible(on)
+        self.more.setText("Скрыть настройки" if on else "Дополнительные настройки")
+        if on and self.original_size and not self._auditing:
+            self._auditing = True
+            self._request_audit()
+        h = self.screen().availableGeometry().height()
+        self.layout().activate()
+        self.resize(self.width(), min(710, h - 90) if on else 340)
+        if self.isVisible():
+            area = self.screen().availableGeometry()
+            self.move(self.x(), max(area.top(), min(self.y(), area.bottom() - self.frameGeometry().height())))
+
+    def _detect(self):
+        groups = {}
+        for page in self.tab.model.pages:
+            groups.setdefault(page["src"], []).append(page["idx"])
+        key = ("profile", id(self))
+        self.finished.connect(lambda *_: self.tab.service.cancel(key))
+        self.tab.service.submit("profile", (groups,), sids=list(groups), priority=-50, key=key,
+                                callback=lambda res: self._detected(res[2]), errback=lambda _: self._detected(None))
+
+    def _detected(self, count):
+        self.scan_count = count
+        n = len(self.tab.model.pages)
+        if count is None:
+            hint = "Не удалось подобрать режим. Выберите его вручную."
+        elif count:
+            hint = f"Листов с крупными сканами — {count} из {n}."
+            if count * 2 >= n:
+                hint += " Рекомендуем «Сканы с телефона»."
+                if not self._manual:
+                    self.preset.blockSignals(True)
+                    self.preset.setCurrentIndex(self.preset.findData("phone_scans"))
+                    self.preset.blockSignals(False)
+                    self._apply_preset()
+        else:
+            hint = "Крупных сканов для сжатия нет. Рекомендуем «Стандарт»."
+        self.recommendation.setText(hint)
+        self.save_button.setEnabled(True)
+
+    def _selected(self, *_):
+        self._manual = True
+        self.save_button.setEnabled(True)
+        self._apply_preset()
 
     def _qtext(self, q: int) -> str:
         name = "максимальное" if q >= 92 else "высокое" if q >= 80 else "среднее" if q >= 60 else "низкое"
@@ -169,17 +230,27 @@ class OptimizeDialog(QDialog):
 
     def _apply_preset(self) -> None:
         k = self.preset.currentData()
-        scans = k == "phone_scans"
-        self.scroll.setVisible(not scans)
-        self.scan_note.setVisible(scans)
-        if scans:
+        self.description.setText({
+            "phone_scans": "Сжимает фотографии на весь лист, даже если указано 72 dpi. Цвет и текстовый слой сохранятся. Проверьте мелкие детали в копии.",
+            "standard": "Для документов с текстом и иллюстрациями. Скан с низким разрешением может остаться почти того же размера.",
+            "print": "Для печати и чертежей. Сохраняет больше деталей, но уменьшает размер файла слабее.",
+            "screen": "Для просмотра на экране. Мелкий текст на картинках может потерять чёткость.",
+            "custom": "Вы задаёте качество изображений и выбираете, какие данные удалить из копии.",
+        }[k])
+        self.more.setVisible(k != "phone_scans")
+        if not self.more.isChecked():
+            self.layout().activate()
+            self.resize(self.width(), 305 if k == "phone_scans" else 340)
+        if k == "phone_scans":
+            self.more.setChecked(False)
             return
-        self.qlbl.setText(self._qtext(self.quality.value()))
         if k == "custom":
+            self.more.setChecked(True)
             return
-        p = O.PRESETS[k]
         self._loading = True
-        self.images.setChecked(True)
+        p = O.PRESETS[k]
+        for w in self.scroll.findChildren(QCheckBox):
+            w.setChecked(w in (self.images, self.bitonal, self.subset, self.js, self.thumbs, self.clean))
         self.dpi.setValue(p["dpi"])
         self.thr.setValue(p["threshold"])
         self.quality.setValue(p["quality"])
@@ -189,9 +260,7 @@ class OptimizeDialog(QDialog):
     def _custom(self, *_):
         self.qlbl.setText(self._qtext(self.quality.value()))
         if not self._loading:
-            self.preset.blockSignals(True)
             self.preset.setCurrentIndex(self.preset.findData("custom"))
-            self.preset.blockSignals(False)
 
     def _request_audit(self) -> None:
         m = self.tab.model
@@ -211,7 +280,7 @@ class OptimizeDialog(QDialog):
                 pc = QTableWidgetItem(f"{100 * v / max(1, total):.0f}")
                 pc.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.audit.setItem(i, 2, pc)
-            self.total.setText(f"Исходный файл: {fmt_size(total)}, листов: {m.main_source.page_count}")
+            self.total.setText("Что занимает место в исходном файле")
 
         key = ("audit", id(self))
         self.finished.connect(lambda *_: self.tab.service.cancel(key))
@@ -230,3 +299,59 @@ class OptimizeDialog(QDialog):
             "flatten": self.flatten.isChecked(), "remove_links": self.links.isChecked(),
             "remove_hidden_text": self.hidden.isChecked(), "clean": self.clean.isChecked(),
         }
+
+
+def saving_summary(before, after):
+    if not before or before <= 0 or after <= 0:
+        return "Копия сохранена"
+    delta = (before - after) * 100 / before
+    if abs(delta) < 1:
+        return "Размер почти не изменился" if before != after else "Размер не изменился"
+    if delta < 0:
+        return f"Копия больше на {-delta:.0f} %"
+    percent = f"Экономия {min(99, round(delta))} %"
+    if before >= 2 * after:
+        return f"{percent}   ·   сжатие в {before / after:.1f} раза".replace(".", ",")
+    return percent
+
+
+def show_result(parent, path, before, info, suggest_scans):
+    import os
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Копия сохранена")
+    dlg.setMinimumWidth(440)
+    layout = QVBoxLayout(dlg)
+    layout.setContentsMargins(22, 18, 22, 18)
+    layout.setSpacing(12)
+    after = info["size"]
+    title = QLabel(saving_summary(before, after))
+    title.setProperty("role", "title")
+    layout.addWidget(title)
+    layout.addWidget(QLabel(f"{fmt_size(before)}   →   {fmt_size(after)}" if before else fmt_size(after)))
+    name = QLabel()
+    name.setTextFormat(Qt.PlainText)
+    name.setText(name.fontMetrics().elidedText(os.path.basename(path), Qt.ElideMiddle, 390))
+    name.setToolTip(path)
+    layout.addWidget(name)
+    if info.get("scans"):
+        note = f"Сжато сканов — {info['scans']}. Проверьте читаемость мелкого текста."
+    elif "scans" in info:
+        note = "Нет подходящих сканов или повторное сжатие не дало выигрыша."
+    elif before and after >= before * .99:
+        note = ("Попробуйте режим «Сканы с телефона»." if suggest_scans else
+                "Возможно, изображения уже сжаты или их разрешение ниже порога.")
+    else:
+        note = ""
+    if note:
+        desc = QLabel(note)
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+    buttons = QDialogButtonBox()
+    buttons.addButton("Закрыть", QDialogButtonBox.RejectRole)
+    buttons.addButton("Открыть копию", QDialogButtonBox.AcceptRole).setProperty("primary", True)
+    buttons.accepted.connect(dlg.accept)
+    buttons.rejected.connect(dlg.reject)
+    layout.addWidget(buttons)
+    result = dlg.exec()
+    dlg.deleteLater()
+    return result
