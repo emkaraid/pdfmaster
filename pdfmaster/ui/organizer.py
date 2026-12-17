@@ -1,7 +1,7 @@
 """Режим «Систематизировать листы» — крупная сетка миниатюр, как в Acrobat."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QItemSelectionModel, QPoint, Qt
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QSlider, QToolButton,
                                QVBoxLayout, QWidget)
 
@@ -35,6 +35,7 @@ class Organizer(QWidget):
             b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             b.setAutoRaise(True)
             b.setToolTip(tip)
+            b.setAccessibleName(text or tip)
             b.clicked.connect(slot)
             bl.addWidget(b)
             return b
@@ -42,8 +43,7 @@ class Organizer(QWidget):
         btn("", "rotateleft", lambda: self._act("rotl"), "Повернуть против часовой")
         btn("", "rotate", lambda: self._act("rot"), "Повернуть по часовой")
         btn("Удалить", "trash", lambda: self._act("delete"), "Удалить выбранные листы (⌫)")
-        ins = btn("Вставить", "insert", self._insert_menu, "Вставить пустой лист или файл после выбранного")
-        ins.setPopupMode(QToolButton.InstantPopup)
+        self.insert_button = btn("Вставить", "insert", self._insert_menu, "Вставить пустой лист или файл после выбранного")
         btn("Извлечь…", "extract", lambda: self._act("extract"), "Выбранные листы — в отдельный PDF")
         btn("Разделить…", "split", tab.split_doc, "По диапазонам или каждые N листов")
         self.info = QLabel("")
@@ -52,13 +52,14 @@ class Organizer(QWidget):
         bl.addStretch(1)
         bl.addWidget(QLabel("Размер:"))
         self.size = QSlider(Qt.Horizontal)
+        self.size.setAccessibleName("Размер миниатюр")
         self.size.setRange(100, 340)
         self.size.setValue(170)
         self.size.setMaximumWidth(140)
         bl.addWidget(self.size)
         done = QPushButton("Готово")
         done.setDefault(True)
-        done.clicked.connect(lambda: tab.ctx.request_organizer(False))
+        done.clicked.connect(self._finish)
         bl.addWidget(done)
         lay.addWidget(bar)
         self.grid = ThumbPanel(tab, grid=True)
@@ -71,6 +72,23 @@ class Organizer(QWidget):
         g.selectionPids.connect(self._sel_changed)
         g.insertAt.connect(self._insert_at)
         g.pageOpened.connect(self._open_page)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self.grid.selectionModel().hasSelection():
+            self.grid.setCurrentRow(self.tab.view.current_page(), QItemSelectionModel.NoUpdate)
+        if self.grid.currentItem() is not None:
+            self.grid.scrollToItem(self.grid.currentItem())
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape:
+            self._finish()
+            return
+        super().keyPressEvent(event)
+
+    def _finish(self) -> None:
+        self.tab.ctx.request_organizer(False)
+        self.tab.view.setFocus()
 
     def _pids(self) -> list:
         return self.grid.selected_pids() or ([self.tab.model.pages[self.tab.view.current_page()]["id"]]
@@ -89,7 +107,7 @@ class Organizer(QWidget):
     def _insert_menu(self) -> None:
         pids = self._pids()
         at = (self.tab.model.page_index(pids[-1]) + 1) if pids else len(self.tab.model.pages)
-        self._insert_at(at, self.mapToGlobal(QPoint(300, 40)))
+        self._insert_at(at, self.insert_button.mapToGlobal(QPoint(0, self.insert_button.height())))
 
     def _insert_at(self, at: int, gpos: QPoint) -> None:
         m = QMenu(self)
@@ -98,7 +116,7 @@ class Organizer(QWidget):
         m.exec(gpos)
 
     def _open_page(self, i: int) -> None:
-        self.tab.ctx.request_organizer(False)
+        self._finish()
         self.tab.view.go_to_page(i)
 
     def rebuild(self) -> None:

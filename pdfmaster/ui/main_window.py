@@ -7,7 +7,7 @@ import sys
 from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QPalette, QPixmap
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
-                               QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QStackedWidget,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QTabBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from ..core.library import Library
@@ -151,14 +151,18 @@ class DropZone(QFrame):
             self.win.open_dialog()
 
 
-class EmptyState(QWidget):
+class EmptyState(QScrollArea):
     """Стартовый экран: карточка с зоной перетаскивания, кнопками и недавними файлами."""
 
     def __init__(self, win: "MainWindow"):
         super().__init__()
-        self.setObjectName("welcome")
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        content.setObjectName("welcome")
+        self.setWidget(content)
         self.win = win
-        outer = QVBoxLayout(self)
+        outer = QVBoxLayout(content)
         outer.addStretch(1)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -235,6 +239,7 @@ class EmptyState(QWidget):
             if it.widget():
                 it.widget().deleteLater()
         rec = self.win.ctx.recent()[:5]
+        self.verticalScrollBar().setValue(0)
         self.recent_title.setVisible(bool(rec))
         home = os.path.expanduser("~")
         for p in rec:
@@ -263,10 +268,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         self.setUnifiedTitleAndToolBarOnMac(False)
         self.setAcceptDrops(True)
-        self.resize(1400, 900)
+        available = self.screen().availableGeometry()
+        self.resize(min(1400, available.width()-32), min(900, available.height()-56))
         g = ctx.settings.value("geometry")
         if g is not None:
             self.restoreGeometry(g)
+            if not self.isMaximized() and not self.isFullScreen():
+                available = self.screen().availableGeometry()
+                self.resize(min(self.width(), available.width()), min(self.height(), available.height()-44))
         self.stack = QStackedWidget()
         self.stack.setObjectName("rootStack")
         self.tabs = QTabWidget()
@@ -369,7 +378,7 @@ class MainWindow(QMainWindow):
                 ("stamp", "Подпись и печать", "stamp", "Ctrl+K", "Библиотека подписей и печатей (⌘K)"),
                 ("measure", "Линейка", "ruler", "Ctrl+Shift+M",
                  "Измерить расстояние, длину ломаной или площадь в масштабе чертежа (⇧⌘M)")):
-            a = A(text, lambda _=False, k=key: self.set_mode(k), sc, ic, tip, checkable=True)
+            a = A(text, lambda _=False, k=key: self.set_mode(k), sc, ic, f"{text}\n{tip}", checkable=True)
             a.setIcon(icons.icon(ic, on=theme.tokens()["accent"]))
             self._mode_icons[key] = ic
             self.mode_group.addAction(a)
@@ -545,13 +554,16 @@ class MainWindow(QMainWindow):
         self._fit_toolbar()
 
     def _fit_toolbar(self) -> None:
-        layout = "small" if self.width() < 1185 else "compact" if self.width() < 1330 else "full"
+        layout = ("small" if self.width() < 1050 else "medium" if self.width() < 1185
+                  else "compact" if self.width() < 1330 else "full")
         if layout == self._toolbar_layout:
             return
         self._toolbar_layout = layout
         for a in self._toolbar_buttons:
             compact = layout != "full"
-            icon_only = (layout == "small" or (compact and a in (self.a_open, self.a_save)))
+            labelled = (self.a_modes["edit"], self.a_modes["scan"], self.a_modes["addtext"])
+            icon_only = (layout == "small" or (layout == "medium" and a not in labelled)
+                         or (compact and a in (self.a_open, self.a_save)))
             w = self.toolbar.widgetForAction(a)
             if w is not None:
                 w.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
@@ -601,12 +613,19 @@ class MainWindow(QMainWindow):
         self.page_spin.setFixedHeight(22)
         self.page_spin.setObjectName("pageSpin")
         self.page_spin.valueChanged.connect(lambda v: self.tab() and self.tab().view.go_to_page(v - 1))
+        self.page_spin.lineEdit().returnPressed.connect(self._finish_page_number)
         lay.addWidget(self.page_spin)
         lay.addWidget(nxt)
         self.page_total = QLabel("из 1")
         lay.addWidget(self.page_total)
         sb.addPermanentWidget(w)
         self.page_nav = w
+
+    def _finish_page_number(self):
+        tab = self.tab()
+        if tab:
+            self.page_spin.interpretText()
+            tab.view.setFocus()
 
     def _update_mode_hint(self) -> None:
         t = self.tab()
@@ -707,8 +726,7 @@ class MainWindow(QMainWindow):
         t = self.tabs.widget(i)
         t.draft.clear()
         self.tabs.removeTab(i)
-        shared = {aid for tab in self.tabs_list() for aid in tab.model.assets}
-        self.ctx.service.release(t.model.sources, t.model.assets.keys() - shared)
+        t.release_resources()
         t.deleteLater()
         if self.tabs.count() == 0:
             self.stack.setCurrentWidget(self.empty)

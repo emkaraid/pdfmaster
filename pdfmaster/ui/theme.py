@@ -192,7 +192,7 @@ QPushButton[primary="true"]:hover {{ background: {t['accent_hover']}; border-col
 QPushButton[ghost="true"] {{ background: transparent; border-color: transparent; color: {t['text2']}; }}
 QPushButton[ghost="true"]:hover {{ background: {t['hover']}; color: {t['text']}; }}
 QPushButton[listitem="true"] {{
-    text-align: left; padding: 7px 10px; background: transparent;
+    text-align: left; padding: 5px 7px; background: transparent;
     border: 1px solid transparent; border-radius: 8px; color: {t['text']};
 }}
 QPushButton[listitem="true"]:hover {{ background: {t['hover']}; }}
@@ -289,8 +289,8 @@ QPushButton[recent="true"]:hover {{ background: {t['hover']}; border-color: {t['
 /* ---------- прокрутка, подсказки, меню ---------- */
 QScrollBar:vertical {{ background: transparent; width: 11px; margin: 2px; }}
 QScrollBar:horizontal {{ background: transparent; height: 11px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: {t['scroll']}; border-radius: 3px; min-height: 36px; margin: 0 2px; }}
-QScrollBar::handle:horizontal {{ background: {t['scroll']}; border-radius: 3px; min-width: 36px; margin: 2px 0; }}
+QScrollBar::handle:vertical {{ background: {t['scroll']}; border-radius: 3px; min-height: 36px; }}
+QScrollBar::handle:horizontal {{ background: {t['scroll']}; border-radius: 3px; min-width: 36px; }}
 QScrollBar::handle:hover {{ background: {t['scroll_hover']}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}

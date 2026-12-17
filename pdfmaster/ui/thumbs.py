@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QItemSelectionModel, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QListView, QListWidget, QListWidgetItem, QMenu, QStyle,
                                QStyledItemDelegate)
@@ -68,6 +68,10 @@ class _Delegate(QStyledItemDelegate):
         if sel:
             p.setPen(Qt.NoPen)
             p.setBrush(theme.color("accent_tint"))
+            p.drawRoundedRect(QRectF(r).adjusted(4, 2, -4, -2), 10, 10)
+        if opt.state & QStyle.State_HasFocus:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(theme.color("accent_text"), 1.5, Qt.DashLine))
             p.drawRoundedRect(QRectF(r).adjusted(4, 2, -4, -2), 10, 10)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(0, 0, 0, 30))
@@ -239,14 +243,21 @@ class ThumbPanel(QListWidget):
     def rebuild(self) -> None:
         self._building = True
         sel = set(self.selected_pids())
+        current = self.currentItem().data(PID) if self.currentItem() else None
+        row = self.currentRow()
         self.clear()
-        for ref in self.tab.model.pages:
+        for i, ref in enumerate(self.tab.model.pages):
             it = QListWidgetItem()
             it.setData(PID, ref["id"])
+            it.setData(Qt.AccessibleTextRole, f"Лист {i + 1}")
             it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled)
             self.addItem(it)
+            if ref["id"] == current:
+                row = i
             if ref["id"] in sel:
                 it.setSelected(True)
+        if row >= 0 and self.count():
+            self.setCurrentRow(min(row, self.count() - 1), QItemSelectionModel.NoUpdate)
         self._building = False
         live = {r["id"] for r in self.tab.model.pages}
         for pid in list(self._pix):
@@ -259,8 +270,17 @@ class ThumbPanel(QListWidget):
 
     def set_current(self, i: int) -> None:
         it = self.item(i)
+        previous = self.current_pid
         self.current_pid = it.data(PID) if it else None
         if it and not self.grid:
+            # После перехода в документе действия над листом не должны
+            # по-прежнему применяться к единственной предыдущей миниатюре.
+            if previous != self.current_pid and self.selectionModel().hasSelection():
+                selected = self.selectedItems()
+                if len(selected) == 1 and selected[0].data(PID) == previous:
+                    self.clearSelection()
+            if not self.selectionModel().hasSelection():
+                self.setCurrentRow(i, QItemSelectionModel.NoUpdate)
             self.scrollToItem(it, QAbstractItemView.EnsureVisible)
         self.viewport().update()
 
@@ -270,8 +290,14 @@ class ThumbPanel(QListWidget):
 
     def select_pids(self, pids) -> None:
         pids = set(pids)
+        first = None
         for i in range(self.count()):
-            self.item(i).setSelected(self.item(i).data(PID) in pids)
+            selected = self.item(i).data(PID) in pids
+            self.item(i).setSelected(selected)
+            if selected and first is None:
+                first = i
+        if first is not None:
+            self.setCurrentRow(first, QItemSelectionModel.NoUpdate)
 
     def _emit_order(self) -> None:
         if self._building:
@@ -401,4 +427,12 @@ class ThumbPanel(QListWidget):
         if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.selected_pids():
             self.contextAction.emit("delete", self.selected_pids())
             return
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.currentRow() >= 0:
+            (self.pageOpened if self.grid else self.pageActivated).emit(self.currentRow())
+            return
+        before = self.currentRow()
         super().keyPressEvent(e)
+        if (not self.grid and self.currentRow() >= 0 and self.currentRow() != before
+                and e.modifiers() == Qt.NoModifier
+                and e.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End, Qt.Key_PageUp, Qt.Key_PageDown)):
+            self.pageActivated.emit(self.currentRow())

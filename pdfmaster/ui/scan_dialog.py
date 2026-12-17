@@ -5,7 +5,7 @@ import pymupdf as fitz
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
-                               QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout)
+                               QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout)
 
 from ..core import scan_patch
 
@@ -14,7 +14,9 @@ class ScanDialog(QDialog):
     def __init__(self, tab, page, rect, existing=None):
         super().__init__(tab)
         self.setWindowTitle("Правка скана")
-        self.setMinimumWidth(530)
+        self._images = {}
+        self.setMinimumWidth(580)
+        self.resize(min(790, self.screen().availableGeometry().width()-60), 540)
         self.existing = existing
         self.obj = dict(existing or {"t": "scan", "rect": list(rect), "angle": tab.model.upright_angle(page.ref)})
         self.tab = tab
@@ -27,24 +29,47 @@ class ScanDialog(QDialog):
         layout.setSpacing(10)
         label = QLabel("Выделенный фрагмент")
         label.setProperty("role", "title")
-        layout.addWidget(label)
+        header = QHBoxLayout()
+        header.addWidget(label)
+        header.addStretch()
+        self.zoom = QCheckBox("Увеличить для сверки")
+        self.zoom.setToolTip("Приближает оба фрагмента. Двигайте ползунок, чтобы сверить строку.")
+        self.zoom.toggled.connect(self._display)
+        header.addWidget(self.zoom)
+        layout.addLayout(header)
         self.original = QLabel("Распознаю текст на этом компьютере…")
         self.result = QLabel()
         for w in (self.original, self.result):
             w.setAlignment(Qt.AlignCenter)
-            w.setFixedSize(490, 86)
+            w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+            w.setMinimumHeight(78)
+            w.setAccessibleName("Оригинал" if w is self.original else "После правки")
             w.setObjectName("scanPreview")
-        layout.addWidget(self.original)
+        layout.addWidget(self.original, 1)
+        self.pan = QSlider(Qt.Horizontal)
+        self.pan.setRange(0, 1000)
+        self.pan.setAccessibleName("Положение в строке")
+        self.pan.setToolTip("Прокрутить оригинал и результат вместе")
+        self.pan.hide()
+        self.pan.valueChanged.connect(self._display)
+        layout.addWidget(self.pan)
         self.note = QLabel("Вы можете сразу ввести новый текст.")
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
         self.edit = QLineEdit(self.obj.get("text", ""))
         self.edit.setAccessibleName("Новый текст")
-        self.edit.setMaxLength(160)
+        self.edit.setMaxLength(512)
         self.edit.setPlaceholderText("Введите цифры или слова для замены")
         self.edit.setClearButtonEnabled(True)
         self.edit.returnPressed.connect(self.accept)
-        layout.addWidget(self.edit)
+        entry = QHBoxLayout()
+        entry.addWidget(self.edit, 1)
+        self.readings = QPushButton("Варианты")
+        self.readings.setToolTip("Выбрать другой вариант распознавания всей строки")
+        self.readings.setAutoDefault(False)
+        self.readings.hide()
+        entry.addWidget(self.readings)
+        layout.addLayout(entry)
         row = QHBoxLayout()
         self.family = QComboBox()
         self.family.addItem("Times New Roman", "serif")
@@ -90,11 +115,15 @@ class ScanDialog(QDialog):
         after = QLabel("Результат")
         after.setProperty("role", "title")
         layout.addWidget(after)
-        layout.addWidget(self.result)
+        layout.addWidget(self.result, 1)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         self.hint.setMinimumHeight(36)
         layout.addWidget(self.hint)
+        self.confirm = QCheckBox("Оставить сильно уменьшенный текст")
+        self.confirm.hide()
+        self.confirm.toggled.connect(self._refresh)
+        layout.addWidget(self.confirm)
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
         buttons.button(QDialogButtonBox.Cancel).setAutoDefault(False)
@@ -128,19 +157,50 @@ class ScanDialog(QDialog):
         tab.service.submit("scan", (sid, page.ref["idx"], self.obj["angle"], self.selection), sids=[sid],
                            priority=-60, callback=self._loaded, errback=self._failed, key=key)
 
-    @staticmethod
-    def _show(label, png):
+    def _show(self, label, png):
         pix = QPixmap()
         pix.loadFromData(png)
-        ratio = label.devicePixelRatioF()
-        pix = pix.scaled(int(470 * ratio), int(76 * ratio), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        pix.setDevicePixelRatio(ratio)
-        label.setPixmap(pix)
+        self._images[label] = pix
+        self._display()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._images:
+            self._display()
+
+    def _display(self, *_):
+        if not self._images:
+            return
+        w = max(1, self.original.width()-16)
+        h = max(1, min(self.original.height(), self.result.height())-10)
+        before = self._images[self.original]
+        wide = before.width()*h > w*before.height()
+        self.zoom.setVisible(wide or self.zoom.isChecked())
+        self.zoom.setEnabled(wide)
+        self.pan.setVisible(wide and self.zoom.isChecked())
+        for label, src in self._images.items():
+            ratio = label.devicePixelRatioF()
+            if not self.pan.isHidden():
+                span = max(1, round(w*src.height()/h))
+                start = round((src.width()-span)*self.pan.value()/self.pan.maximum())
+                src = src.copy(start, 0, span, src.height())
+            pix = src.scaled(int(w*ratio), int(h*ratio), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            pix.setDevicePixelRatio(ratio)
+            label.setPixmap(pix)
 
     def _loaded(self, res):
         self.info = res[2]
         self._show(self.original, res[3])
         self.recognized = self.info["recognized"]
+        if self.info.get("alternatives"):
+            menu = QMenu(self.readings)
+            for value in [self.recognized, *self.info["alternatives"]]:
+                if len(value) > self.edit.maxLength():
+                    continue
+                action = menu.addAction(value.replace("&", "&&"))
+                action.triggered.connect(lambda checked=False, t=value: self._choose(t))
+            self.readings.setMenu(menu)
+            self.readings.show()
         if not self.existing:
             style = self.info.get("style", {})
             if "family" in style:
@@ -170,16 +230,30 @@ class ScanDialog(QDialog):
         self.italic.setEnabled(True)
         self.family.setEnabled(True)
         self.bold.setEnabled(True)
+        if len(self.recognized) > self.edit.maxLength() and not self.existing:
+            self.note.setText("Строка слишком длинная. Выделите только изменяемую часть.")
+            self.readings.hide()
+            self._refresh()
+            return
         if self.recognized and not self.existing and not self.edit.isModified():
             self.edit.setText(self.recognized)
-            self.edit.selectAll()
+            self.edit.end(False)
+            self.edit.home(True)
         if self.existing:
             self.note.setText("Измените текст или верните исходный фрагмент.")
+        elif self.recognized and self.info.get("uncertain"):
+            self.note.setText("Возможны ошибки распознавания. Сверьте буквы, цифры и знаки с оригиналом.")
         elif self.recognized:
             self.note.setText("Сверьте распознанный текст с оригиналом и исправьте нужные знаки.")
         else:
-            self.note.setText("Распознать текст не удалось. Введите замену вручную.")
+            self.note.setText("Введите замену вручную или выделите одну строку с небольшим запасом.")
         self._refresh()
+
+    def _choose(self, value):
+        self.edit.setFocus()
+        self.edit.selectAll()
+        self.edit.insert(value)  # Предыдущий текст доступен через отмену.
+        self.edit.setCursorPosition(0)
 
     def _failed(self, msg):
         self.original.setText("Не удалось получить фрагмент. Выделите его заново.")
@@ -188,6 +262,9 @@ class ScanDialog(QDialog):
 
     def _schedule(self, *_):
         self.apply.setEnabled(False)
+        self.confirm.blockSignals(True)
+        self.confirm.setChecked(False)
+        self.confirm.blockSignals(False)
         self.timer.start()
 
     def _refresh(self):
@@ -197,7 +274,7 @@ class ScanDialog(QDialog):
         text = self.edit.text().strip()
         style = self.info["style"]
         self.obj.update(text=text, selection=self.selection, ink=self.info["ink"],
-                        fit=style, bounds=self.info["bounds"], color=style.get("color", "#101010"),
+                        fit=style, slope=self.info.get("slope", 0.), bounds=self.info["bounds"], color=style.get("color", "#101010"),
                         italic=self.italic.isChecked(), expand=self.expand.isChecked(),
                         limit=self.info["limit"] if self.expand.isChecked() else 1.,
                         soft=self.info["soft"] if self.soft.isChecked() else 0.,
@@ -205,6 +282,7 @@ class ScanDialog(QDialog):
                         percent=self.percent.value(), bold=self.bold.isChecked(),
                         align="center" if self.center.isChecked() else "left", plain=self.white.isChecked(),
                         background="#ffffff" if self.white.isChecked() else self.info["paper"])
+        small = False
         try:
             if text:
                 self.patch, rect, ratio = scan_patch.render(self.obj, self.info)
@@ -212,6 +290,7 @@ class ScanDialog(QDialog):
                 before, after = scan_patch.compare(self.patch, self.info)
                 self._show(self.original, before)
                 self._show(self.result, after)
+                small = ratio < .60
                 if ratio < .97:
                     self.hint.setText(f"Текст уменьшен до {ratio:.0%} выбранного размера. "
                                       "Проверьте границы поля или сократите строку.")
@@ -220,14 +299,20 @@ class ScanDialog(QDialog):
                 else:
                     self.hint.setText("Проверьте текст и линии бланка. Сохраните изменения в копии.")
             else:
+                self._images.pop(self.result, None)
+                self._show(self.original, scan_patch.encode(self.info["original"]))
                 self.hint.clear()
                 self.result.setText("Здесь появится исправленный фрагмент")
         except Exception as exc:
+            self._images.pop(self.result, None)
+            self.confirm.hide()
             self.result.setText("Не удалось показать замену. Проверьте символы.")
             self.hint.setText(str(exc))
             self.apply.setEnabled(False)
             return
-        self.apply.setEnabled(bool(text) and self.obj != self.existing)
+        self.confirm.setVisible(small)
+        self.apply.setEnabled(bool(text) and self.obj != self.existing and
+                              (not small or self.confirm.isChecked()))
 
     def accept(self):
         if self.timer.isActive():

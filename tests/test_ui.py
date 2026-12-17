@@ -36,6 +36,9 @@ def ui(tmp_path_factory):
         t.model.mark_saved()
         win.close_tab(i)
     ctx.service.shutdown()
+    from PySide6.QtCore import QEvent
+    win.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
     if old is None:
         os.environ.pop("PDFM_SUPPORT_DIR", None)
     else:
@@ -800,3 +803,40 @@ def test_progress_does_not_dispatch_events_in_set_value(ui):
     progress.reject()
     pump(app, .03)
     assert events == [1] and not progress.isVisible()
+
+
+def test_scan_review_long_lines_and_tiny_type(ui, tmp_path):
+    from pdfmaster.ui.scan_dialog import ScanDialog
+    from tests.test_scan import fixture
+    app, _, win = ui
+    model = fixture(tmp_path / "review.pdf")
+    tab = win.add_tab(model)
+    dlg = ScanDialog(tab, tab.view.page_item_at_index(0), [20, 55, 360, 78])
+    dlg.show()
+    try:
+        assert pump(app, until=lambda: dlg.info is not None)
+        dlg.edit.setText("12345")
+        assert pump(app, until=dlg.apply.isEnabled)
+        assert dlg.zoom.isEnabled()
+        dlg.zoom.click()
+        pump(app, .08)
+        assert dlg.pan.isVisible()
+        dlg.pan.setValue(710)
+        assert dlg.original.pixmap().size() == dlg.result.pixmap().size()
+        dlg._choose("123456")
+        assert dlg.edit.text() == "123456"
+        dlg.edit.undo()
+        assert dlg.edit.text() == "12345"
+        dlg.edit.setText("123456789" * 25)
+        dlg.accept()
+        assert dlg.confirm.isVisible() and not dlg.apply.isEnabled() and not model.assets
+        dlg.confirm.click()
+        assert dlg.apply.isEnabled()
+        dlg.edit.clear()
+        assert pump(app, until=lambda: dlg.result.pixmap().isNull())
+        dlg.pan.setValue(100)
+        assert dlg.result.pixmap().isNull() and not dlg.apply.isEnabled()
+        assert not dlg.confirm.isChecked() and dlg.confirm.isHidden()
+    finally:
+        dlg.reject()
+        win.close_tab(win.tabs.indexOf(tab))

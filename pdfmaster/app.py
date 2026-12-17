@@ -132,7 +132,13 @@ def main(argv: list[str] | None = None) -> int:
             QTimer.singleShot(100, check)
         check.n = 0
         QTimer.singleShot(500, check)
-    return app.exec()
+    code = app.exec()
+    # Завершаем дерево виджетов от окна к дочерним элементам, пока Qt ещё
+    # работает. Иначе при завершении Python порядок удаления обёрток случаен.
+    app.window = None
+    win.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    return code
 
 
 if __name__ == "__main__":

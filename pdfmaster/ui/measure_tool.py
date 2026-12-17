@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainterPath, QPen
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QGraphicsEllipseItem, QGraphicsItem,
+from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QGraphicsEllipseItem, QGraphicsItem,
                                QGraphicsPathItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QHBoxLayout,
                                QInputDialog, QLabel, QListWidget, QPushButton, QRadioButton, QVBoxLayout, QWidget)
 
@@ -35,15 +35,15 @@ class MeasurePanel(QWidget):
         hint.setProperty("role", "hint")
         lay.addWidget(hint)
         self.kind = QButtonGroup(self)
-        row = QHBoxLayout()
+        self.kind_row = QHBoxLayout()
         for i, (k, name) in enumerate((("dist", "Длина"), ("poly", "Ломаная"), ("area", "Площадь"))):
             rb = QRadioButton(name)
             rb.setProperty("k", k)
             self.kind.addButton(rb, i)
-            row.addWidget(rb)
+            self.kind_row.addWidget(rb)
             if i == 0:
                 rb.setChecked(True)
-        lay.addLayout(row)
+        lay.addLayout(self.kind_row)
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Масштаб:"))
         self.scale = QComboBox()
@@ -101,8 +101,15 @@ class MeasurePanel(QWidget):
         self._extra = [self.list_title, self.list, doc, clr]
         self.set_has(False)
         self.kind.idToggled.connect(lambda *_: self.changed.emit())
+        self._scale_index = self.scale.currentIndex()
         self.scale.currentIndexChanged.connect(self._scale_changed)
         self._custom = None
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        buttons = self.kind.buttons()
+        width = sum(b.sizeHint().width() for b in buttons) + self.kind_row.spacing() * (len(buttons) - 1)
+        self.kind_row.setDirection(QBoxLayout.LeftToRight if self.width() >= width else QBoxLayout.TopToBottom)
 
     def set_has(self, has: bool) -> None:
         """Список и кнопки — только когда есть измерения."""
@@ -120,7 +127,10 @@ class MeasurePanel(QWidget):
             if ok:
                 self.set_custom(n)
             else:
-                self.scale.setCurrentIndex(0)
+                with QSignalBlocker(self.scale):
+                    self.scale.setCurrentIndex(self._scale_index)
+            return
+        self._scale_index = self.scale.currentIndex()
         self.changed.emit()
 
     def set_custom(self, n: float) -> None:
@@ -132,9 +142,9 @@ class MeasurePanel(QWidget):
             i = self.scale.findData(-2)
         else:
             self.scale.setItemText(i, label)
-        self.scale.blockSignals(True)
-        self.scale.setCurrentIndex(i)
-        self.scale.blockSignals(False)
+        with QSignalBlocker(self.scale):
+            self.scale.setCurrentIndex(i)
+        self._scale_index = i
         self.changed.emit()
 
     def chosen_scale(self) -> float | None:

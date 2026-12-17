@@ -801,9 +801,13 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
     if erase:
         for o in erase:
             fill = hex_to_rgb(o.get("background", "#ffffff")) if o.get("white", True) else False
+            area = fitz.Rect(o.get("selection", o["rect"]))
             if o["t"] == "scan":
                 fill = False
-            page.add_redact_annot(fitz.Rect(o.get("selection", o["rect"])), fill=fill, cross_out=False)
+                if "slope" in o:
+                    from .scan_patch import erase_rect
+                    area = erase_rect(o)
+            page.add_redact_annot(area, fill=fill, cross_out=False)
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS,
                               graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                               text=fitz.PDF_REDACT_TEXT_REMOVE)

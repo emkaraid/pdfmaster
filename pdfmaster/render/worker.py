@@ -20,9 +20,10 @@ from ..core.textlines import extract_lines
 
 
 class _LRU(OrderedDict):
-    def __init__(self, cap: int):
+    def __init__(self, cap: int, dispose=None):
         super().__init__()
         self.cap = cap
+        self.dispose = dispose
 
     def get2(self, k):
         if k in self:
@@ -34,7 +35,12 @@ class _LRU(OrderedDict):
         self[k] = v
         self.move_to_end(k)
         while len(self) > self.cap:
-            self.popitem(last=False)
+            self.drop(next(iter(self)))
+
+    def drop(self, k):
+        value = self.pop(k)
+        if self.dispose:
+            self.dispose(value)
 
 
 def _objs_key(objs, skip) -> str:
@@ -47,7 +53,7 @@ class Worker:
         self.sources: dict[str, Source] = {}
         self.assets: dict[str, bytes] = {}
         self.dls = _LRU(6 if ECONOMY else 24)      # (sid, idx) -> DisplayList
-        self.baked = _LRU(2 if ECONOMY else 8)     # (sid, idx, key) -> (doc, DisplayList)
+        self.baked = _LRU(2 if ECONOMY else 8, lambda hit: hit[0].close())
         try:
             fitz.TOOLS.set_aa_level(8)
         except Exception:
@@ -63,14 +69,19 @@ class Worker:
                 dl = self.sources[sid].doc[idx].get_displaylist()
                 self.dls.put(k, dl)
             return dl, self.sources[sid].doc[idx]
-        key = (sid, idx, _objs_key(objs, skip))
+        aids = frozenset(o["asset"] for o in objs if "asset" in o)
+        key = (sid, idx, _objs_key(objs, skip), aids)
         hit = self.baked.get2(key)
         if hit is None:
             tmp = fitz.open()
-            tmp.insert_pdf(self.sources[sid].doc, from_page=idx, to_page=idx, links=False, annots=True)
-            ctx = BakeContext(assets=self.assets)
-            bake_page(tmp[0], objs, ctx, skip=set(skip or ()))
-            hit = (tmp, tmp[0].get_displaylist())
+            try:
+                tmp.insert_pdf(self.sources[sid].doc, from_page=idx, to_page=idx, links=False, annots=True)
+                ctx = BakeContext(assets=self.assets)
+                bake_page(tmp[0], objs, ctx, skip=set(skip or ()))
+                hit = (tmp, tmp[0].get_displaylist())
+            except Exception:
+                tmp.close()
+                raise
             self.baked.put(key, hit)
         return hit[1], hit[0][0]
 
@@ -92,10 +103,12 @@ class Worker:
         kind = msg[0]
         if kind == "release":
             _, sids, aids = msg
-            for cache in (self.dls, self.baked):
-                for key in list(cache):
-                    if key[0] in sids:
-                        del cache[key]
+            for key in list(self.dls):
+                if key[0] in sids:
+                    self.dls.drop(key)
+            for key in list(self.baked):
+                if key[0] in sids or not key[3].isdisjoint(aids):
+                    self.baked.drop(key)
             for sid in sids:
                 src = self.sources.pop(sid, None)
                 if src:
@@ -220,10 +233,15 @@ def worker_main(conn) -> None:
         try:
             res = w.handle(msg, lambda pos, total, job=msg: conn.send(("progress", job[1], pos, total)))
         except Exception as e:  # отдаём ошибку вызывающему
-            rid = msg[1] if len(msg) > 1 and isinstance(msg[1], int) else -1
-            res = ("error", rid, f"{e}", traceback.format_exc())
+            if msg[0] == "src":
+                res = ("source_error", msg[1], str(e))
+            else:
+                rid = msg[1] if len(msg) > 1 and isinstance(msg[1], int) else -1
+                res = ("error", rid, f"{e}", traceback.format_exc())
         if res is not None:
             try:
                 conn.send(res)
             except (BrokenPipeError, OSError):
                 break
+        # recv() может ждать долго. Не держим последнее изображение до следующей задачи.
+        del msg, res

@@ -5,10 +5,10 @@ from PySide6.QtCore import QPointF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
-                               QSizePolicy, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
+                               QSizePolicy, QStackedLayout, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import fonts as F
-from . import icons
+from . import icons, platform_text
 
 PRESET_COLORS = ["#000000", "#1a3fa3", "#c0262d", "#1d7a35"]
 
@@ -149,9 +149,9 @@ class TextProps(QWidget):
         srow.addWidget(self.italic)
         srow.addStretch(1)
         g.addLayout(srow, 1, 1, 1, 3)
-        g.addWidget(QLabel("Цвет"), 2, 0)
         row = QHBoxLayout()
         row.setSpacing(2)
+        row.addWidget(QLabel("Цвет"))
         self.color_btns = []
         for c in PRESET_COLORS:
             b = ColorButton(c)
@@ -166,20 +166,21 @@ class TextProps(QWidget):
         self.custom_btn.clicked.connect(self._pick_color)
         row.addWidget(self.custom_btn)
         self.more = QToolButton()
-        self.more.setText("Другой…")
+        self.more.setText("Ещё…")
+        self.more.setAccessibleName("Выбрать другой цвет")
         self.more.setProperty("chip", True)
         self.more.setCursor(Qt.PointingHandCursor)
         self.more.setToolTip("Выбрать любой цвет")
         self.more.clicked.connect(self._pick_color)
         row.addWidget(self.more)
         row.addStretch(1)
-        g.addLayout(row, 2, 1, 1, 3)
+        g.addLayout(row, 2, 0, 1, 4)
         g.setColumnStretch(1, 1)
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(10)
         lay.addLayout(g)
         self._color = "#000000"
-        self.fit = QCheckBox("Уместить в прежние строки (уменьшить шрифт)")
+        self.fit = QCheckBox("Уместить в прежние строки")
         self.fit.setToolTip("Если новый текст длиннее, кегль уменьшается (до 70 %), чтобы абзац не наползал на "
                             "следующий текст")
         self.fit.toggled.connect(lambda v: None if self._loading else self.changed.emit({"fit": v}))
@@ -206,6 +207,7 @@ class TextProps(QWidget):
         self.fit.setVisible(kind == "para")
         self.fit.setChecked(fit)
         self.family.clear()
+        self.family.setToolTip("")
         if kind != "text":
             self.family.addItem("Как в документе", "orig")
             self.family.setItemData(0, f"Шрифт документа: {F.clean_font_name(doc_font)}", Qt.ToolTipRole)
@@ -338,8 +340,8 @@ class StampPanel(QWidget):
         ol.addWidget(self.size_lbl)
         a = QPushButton("Поставить на все листы")
         a.clicked.connect(lambda: self.toPages.emit("all"))
-        s = QPushButton("Поставить на выбранные листы")
-        s.setToolTip("Выберите листы в колонке миниатюр (⌘-клик)")
+        s = QPushButton("На выбранные листы")
+        s.setToolTip("Выберите листы в колонке миниатюр, удерживая " + ("Ctrl" if platform_text.IS_WIN else "⌘"))
         s.clicked.connect(lambda: self.toPages.emit("selected"))
         ol.addWidget(a)
         ol.addWidget(s)
@@ -431,14 +433,15 @@ class PagesPanel(QWidget):
                 ("rot", "rotate", "Повернуть по часовой", "Повернуть выбранные листы (или текущий)"),
                 ("rotl", "rotateleft", "Повернуть против часовой", ""),
                 ("blank", "blank", "Вставить пустой лист", "После текущего листа"),
-                ("insert", "insert", "Вставить PDF или картинку…", "После текущего листа"),
+                ("insert", "insert", "Вставить PDF или фото…", "После текущего листа"),
                 ("extract", "extract", "Извлечь в отдельный PDF…", "Выбранные листы"),
                 ("split", "split", "Разделить документ…", "По диапазонам или каждые N листов"),
                 ("delete", "trash", "Удалить листы", "Выбранные листы (или текущий)")):
             btn(key, ic, text, tip)
         lay.addSpacing(8)
-        lay.addWidget(_hint("Порядок листов меняется перетаскиванием миниатюр. ⌘-клик и ⇧-клик — выбрать "
-                            "несколько. Файлы из Finder можно бросить прямо в колонку миниатюр."))
+        keys = "Ctrl или Shift" if platform_text.IS_WIN else "⌘ или ⇧"
+        lay.addWidget(_hint("Перетаскивайте миниатюры, чтобы менять порядок листов. Для выбора нескольких "
+                            f"удерживайте {keys}. Файлы из Finder можно бросить прямо в колонку миниатюр."))
         lay.addSpacing(14)
         lay.addWidget(_title("Документ"))
         btn("scan", "scan", "Правка скана", "Заменить слово или цифры на изображении (⇧⌘K)")
@@ -489,7 +492,7 @@ class EraseProps(QWidget):
                               "Без выделенной области — настройка для новых рамок.")
         self.white.toggled.connect(self.whiteChanged.emit)
         lay.addWidget(self.white)
-        self.del_btn = QPushButton(icons.icon("trash"), "Отменить удаление этой области")
+        self.del_btn = QPushButton(icons.icon("undo"), "Отменить удаление")
         self.del_btn.clicked.connect(self.deleteObj.emit)
         lay.addWidget(self.del_btn)
         lay.addStretch(1)
@@ -499,6 +502,22 @@ class EraseProps(QWidget):
         self.white.setChecked(bool(o.get("white", True)) if o else default_white)
         self.white.blockSignals(False)
         self.del_btn.setVisible(o is not None)
+
+
+class _PropertyStack(QStackedLayout):
+    """Высоту прокрутки определяет только открытая панель."""
+
+    def minimumSize(self):
+        page = self.currentWidget()
+        return page.minimumSizeHint() if page else QSize()
+
+    def sizeHint(self):
+        page = self.currentWidget()
+        return page.sizeHint() if page else QSize()
+
+    def heightForWidth(self, width):
+        page = self.currentWidget()
+        return page.heightForWidth(width) if page else -1
 
 
 class SidePanel(QScrollArea):
@@ -513,8 +532,8 @@ class SidePanel(QScrollArea):
         inner = QWidget()
         inner.setObjectName("propsPanel")
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(16, 16, 16, 16)
-        self.stack = QStackedWidget()
+        lay.setContentsMargins(12, 14, 12, 14)
+        self.stack = _PropertyStack()
         self.text = TextProps()
         self.stamps = StampPanel()
         self.pages = PagesPanel()
@@ -524,10 +543,15 @@ class SidePanel(QScrollArea):
         self.measure = MeasurePanel()
         for w in (self.pages, self.text, self.stamps, self.scan, self.erase, self.measure):
             self.stack.addWidget(w)
-        lay.addWidget(self.stack)
+        lay.addLayout(self.stack)
         lay.addStretch(0)
         self.setWidget(inner)
+        self.stack.currentChanged.connect(self._page_changed)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+
+    def _page_changed(self, _index: int) -> None:
+        self.stack.invalidate()
+        self.verticalScrollBar().setValue(0)
 
     def resizeEvent(self, e) -> None:
         # содержимое строго по ширине видимой области — ничего не уезжает за край

@@ -22,8 +22,8 @@ class OptimizeDialog(QDialog):
         self.setObjectName("optimizeDialog")
         self.setMinimumWidth(530)
         right = QVBoxLayout(self)
-        right.setContentsMargins(22, 18, 22, 18)
-        right.setSpacing(12)
+        right.setContentsMargins(20, 14, 20, 14)
+        right.setSpacing(8)
         m = tab.model
         title = QLabel()
         title.setProperty("role", "title")
@@ -37,8 +37,8 @@ class OptimizeDialog(QDialog):
         card = QFrame()
         card.setObjectName("hintBox")
         panel = QVBoxLayout(card)
-        panel.setContentsMargins(14, 14, 14, 14)
-        panel.setSpacing(10)
+        panel.setContentsMargins(12, 10, 12, 10)
+        panel.setSpacing(8)
         self.recommendation = QLabel("Подбираю режим для документа…")
         self.recommendation.setWordWrap(True)
         panel.addWidget(self.recommendation)
@@ -117,7 +117,8 @@ class OptimizeDialog(QDialog):
 
         g2 = QGroupBox("Шрифты")
         v2 = QVBoxLayout(g2)
-        self.subset = QCheckBox("Оставить во встроенных шрифтах только используемые символы")
+        self.subset = QCheckBox("Оставить только используемые символы")
+        self.subset.setToolTip("Удалить неиспользуемые символы из встроенных шрифтов")
         self.subset.setChecked(True)
         v2.addWidget(self.subset)
         controls.addWidget(g2)
@@ -128,11 +129,11 @@ class OptimizeDialog(QDialog):
         self.js.setChecked(True)
         self.thumbs = QCheckBox("Встроенные миниатюры листов")
         self.thumbs.setChecked(True)
-        self.meta = QCheckBox("Метаданные и сведения о документе (автор, программа)")
+        self.meta = QCheckBox("Метаданные документа (автор, программа)")
         self.attach = QCheckBox("Вложенные файлы")
         self.annots = QCheckBox("Комментарии и пометки (аннотации)")
         self.links = QCheckBox("Ссылки")
-        self.flatten = QCheckBox("Сделать комментарии и поля форм частью страницы")
+        self.flatten = QCheckBox("Сделать пометки и поля форм частью страницы")
         self.hidden = QCheckBox("Невидимый текст (слой распознавания у сканов)")
         for w in (self.js, self.thumbs, self.meta, self.attach, self.annots, self.links, self.hidden):
             v3.addWidget(w)
@@ -140,7 +141,8 @@ class OptimizeDialog(QDialog):
         controls.addWidget(self.flatten)
         self.annots.toggled.connect(lambda on: self.flatten.setChecked(False) if on else None)
         self.flatten.toggled.connect(lambda on: self.annots.setChecked(False) if on else None)
-        self.clean = QCheckBox("Удалить неиспользуемые объекты и уплотнить структуру файла")
+        self.clean = QCheckBox("Очистить и уплотнить структуру файла")
+        self.clean.setToolTip("Удалить неиспользуемые объекты и уплотнить структуру файла")
         self.clean.setChecked(True)
         controls.addWidget(self.clean)
         self.total = QLabel("Что занимает место в исходном файле")
@@ -167,9 +169,9 @@ class OptimizeDialog(QDialog):
         for control in (self.dpi, self.thr, self.quality, self.qlbl, self.bitonal, self.gray):
             self.images.toggled.connect(control.setEnabled)
         self.scroll.hide()
-        self.scroll.setMinimumHeight(140)
+        self.scroll.setMinimumHeight(110)
         self.more.toggled.connect(self._details)
-        warn = QLabel("Сохраним отдельную копию. Исходный файл останется без изменений.")
+        warn = QLabel("Исходный файл останется без изменений.")
         warn.setWordWrap(True)
         right.addWidget(warn)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -182,7 +184,7 @@ class OptimizeDialog(QDialog):
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         right.addWidget(bb)
-        self.resize(540, 340)
+        self.resize(570, 340)
         self._manual = self._loading = self._auditing = False
         self._apply_preset()
         self.preset.currentIndexChanged.connect(self._selected)
@@ -206,12 +208,26 @@ class OptimizeDialog(QDialog):
         if on and self.original_size and not self._auditing:
             self._auditing = True
             self._request_audit()
-        h = self.screen().availableGeometry().height()
+        if on:
+            self.scroll.verticalScrollBar().setValue(0)
+            body = self.scroll.widget()
+            body.ensurePolished()
+            width = (body.minimumSizeHint().width() + self.scroll.verticalScrollBar().sizeHint().width()
+                     + self.layout().contentsMargins().left() + self.layout().contentsMargins().right())
+            self.setMinimumWidth(min(max(530, width), self.screen().availableGeometry().width() - 40))
+        else:
+            self.setMinimumWidth(530)
+        self._fit_window()
+
+    def _fit_window(self):
+        area = self.screen().availableGeometry()
         self.layout().activate()
-        self.resize(self.width(), min(710, h - 90) if on else 340)
+        height = min(710, area.height() - 60) if self.more.isChecked() else 340
+        self.resize(self.width(), max(height, self.layout().minimumHeightForWidth(self.width())))
         if self.isVisible():
-            area = self.screen().availableGeometry()
-            self.move(self.x(), max(area.top(), min(self.y(), area.bottom() - self.frameGeometry().height())))
+            frame = self.frameGeometry()
+            self.move(max(area.left(), min(self.x(), area.right() + 1 - frame.width())),
+                      max(area.top(), min(self.y(), area.bottom() + 1 - frame.height())))
 
     def _detect(self):
         groups = {}
@@ -240,6 +256,7 @@ class OptimizeDialog(QDialog):
             hint = "Крупных сканов для сжатия нет. Рекомендуем «Стандарт»."
         self._hint = hint
         self.recommendation.setText("Подберём качество под указанный лимит." if self.preset.currentData() == "target" else hint)
+        self._fit_window()
         self.save_button.setEnabled(True)
         self.preview_button.setEnabled(True)
 
@@ -267,9 +284,7 @@ class OptimizeDialog(QDialog):
             self.recommendation.setText("Подберём качество под указанный лимит." if k == "target" else self._hint)
         self.limit.setVisible(k == "target")
         self.more.setVisible(k not in ("phone_scans", "target"))
-        if not self.more.isChecked():
-            self.layout().activate()
-            self.resize(self.width(), 305 if k == "phone_scans" else 340)
+        self._fit_window()
         if k in ("phone_scans", "target"):
             self.more.setChecked(False)
             return

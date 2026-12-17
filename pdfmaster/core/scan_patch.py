@@ -11,14 +11,25 @@ from PIL import Image, ImageFilter
 from . import scan
 
 
-def _paper(image, bounds):
+def _band(height, width, bounds, slope, selection_width=None):
+    """Маска в исходных координатах, без повторного поворота пикселей бумаги."""
+    w = selection_width or width
+    y = np.arange(height)[:, None]
+    dy = height*slope
+    offset = np.rint((np.arange(width)/max(1, w-1)-.5)*dy).astype(int)
+    lo, hi = (round(v*height) for v in bounds)
+    inside = (y >= (lo+offset if lo else 0)) & (y < (hi+offset if hi < height else height))
+    return np.broadcast_to(inside, (height, width))
+
+
+def _paper(image, bounds, slope=0.):
     """Сохраняем бумагу и сетку. Внутри штрихов берём тон и зерно с того же листа."""
     lum, level, contrast, dark = scan._ink(image)
     _, cols = scan._rules(dark)
     h, w = dark.shape
-    lo, hi = (round(v*h) for v in bounds)
+    band = _band(h, w, bounds, slope)
     mask = lum < level - max(23, contrast * .21)
-    mask[:lo] = mask[hi:] = False
+    mask &= band
     if not mask.any():
         return image.copy()
     # Небольшой запас вокруг размытых краёв.
@@ -28,10 +39,10 @@ def _paper(image, bounds):
         mask[:-1] |= mask[1:]
         mask[:, 1:] |= mask[:, :-1]
         mask[:, :-1] |= mask[:, 1:]
-    mask[:lo] = mask[hi:] = False
+    mask &= band
     mask[:, cols] = False
     clean = ~mask
-    clean[:lo] = clean[hi:] = False
+    clean &= band
     clean[:, cols] = False
     clean &= lum >= level - max(23, contrast*.21)
     rgb = np.array(image)
@@ -83,7 +94,7 @@ def prepare(image, width, info):
     factor = min(1., 160/h, 2000/(width+room))
     dims = max(1, round(width*factor)), max(1, round(h*factor))
     original = image.crop((0, 0, width, h)).resize(dims, Image.Resampling.LANCZOS)
-    cleaned = _paper(original, info['bounds'])
+    cleaned = _paper(original, info['bounds'], info.get('slope', 0.))
     info['limit'] = 1 + room/width
     info['soft'] = info['style'].get('soft', 0.)/h
     info['clean'] = cleaned
@@ -128,9 +139,10 @@ def _run(obj):
     baseline = h*(b+(d-b)*fit.get('baseline', .8))
     base = max(lo+asc*style.size, min(hi-desc*style.size, baseline))
     used = min(space, max(w, start+length+style.size*.08))
-    origin = fitz.Point(box.x0+start, box.y0+base) * ~m
+    slope = obj.get("slope", 0.)*h/w
+    origin = fitz.Point(box.x0+start, box.y0+base+slope*(start-w/2)) * ~m
     box.x1 = box.x0+used
-    angle = math.radians(obj['angle'])
+    angle = math.radians(obj['angle']) + math.atan(slope)
     glyphs = []
     x = 0.
     for ch in text:
@@ -152,7 +164,8 @@ def render(obj, info):
     local = fitz.Point(run.origin)*mat - box.tl
     with fitz.open() as doc:
         page = doc.new_page(width=box.width, height=box.height)
-        Writer(page, BakeContext()).write(Run(run.style, run.glyphs, tuple(local), (1, 0)))
+        direction = fitz.Point(run.d)*mat
+        Writer(page, BakeContext()).write(Run(run.style, run.glyphs, tuple(local), tuple(direction)))
         pix = page.get_pixmap(matrix=fitz.Matrix(width/box.width, h/box.height), alpha=True)
         mask = Image.frombytes('L', (pix.width, pix.height), pix.samples[3::4]).crop((0, 0, width, h))
     if obj['soft']:
@@ -160,9 +173,10 @@ def render(obj, info):
     # Единое RGB-изображение исключает тёмный стык на границе маски в PDF.
     patch = info['context'].crop((0, 0, width, h))
     patch.paste(source, (0, 0))
+    band = _band(h, width, obj["bounds"], obj.get("slope", 0.), source.width)
     if obj['plain']:
-        lo, hi = (round(v*h) for v in obj['bounds'])
-        patch.paste('white', (0, lo, source.width, hi))
+        patch.paste('white', (0, 0, source.width, h), Image.fromarray(band[:, :source.width]))
+    mask = Image.fromarray(np.where(band, np.asarray(mask), 0))
     patch.paste(obj['color'], (0, 0, width, h), mask)
     return patch, rect, ratio
 
@@ -178,3 +192,13 @@ def paint(page, writer, obj, assets):
     page.insert_image(fitz.Rect(obj['rect']), stream=assets[obj['asset']],
                       rotate=int(-obj['angle']) % 360, keep_proportion=False)
     writer.write(_run(obj)[0], invisible=True)
+
+
+def erase_rect(obj):
+    """Вне строки сохраняем исходный поисковый слой, включая подпись поля."""
+    mat = fitz.Matrix(1, 1).prerotate(-obj["angle"])
+    box = fitz.Rect(obj["selection"]) * mat
+    lo, hi = obj["bounds"]
+    delta = abs(obj.get("slope", 0.))*.5
+    return fitz.Rect(box.x0, box.y0 + max(0., lo-delta)*box.height,
+                     box.x1, box.y0 + min(1., hi+delta)*box.height) * ~mat

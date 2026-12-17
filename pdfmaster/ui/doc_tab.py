@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 
 from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, Q
 from ..core import images, ops
 from ..core.model import DocModel, NeedPassword, WrongPassword
 from ..core.textlines import color_int_to_rgb, rgb_to_hex
+from ..render.budget import ECONOMY
 from . import icons
 from .dialogs import SignatureDialog, SplitDialog, StampImportDialog
 from .page_view import PageView
@@ -19,6 +21,8 @@ from .side_panel import SidePanel
 from .thumbs import ThumbPanel
 
 PDF_FILTER = "PDF (*.pdf)"
+IMAGE_CACHE_BYTES = (16 if ECONOMY else 64) * 1024**2
+LINE_CACHE_SIZE = 24 if ECONOMY else 96
 OPEN_FILTER = "Все файлы — PDF распознаётся по содержимому (*);;PDF и картинки (*.pdf *.jpg *.jpeg *.png *.heic *.heif *.tif *.tiff);;PDF (*.pdf)"
 
 
@@ -125,9 +129,10 @@ class DocTab(QWidget):
         self.dark = app_ctx.dark
         self.mode = "select"
         self.last_text_style = {"family": "serif", "size": 12.0, "bold": False, "italic": False, "color": "#000000"}
-        self._lines: dict = {}
+        self._lines = OrderedDict()
         self._lines_pending: set = set()
-        self._assets_q: dict[str, QImage] = {}
+        self._assets_q: OrderedDict[str, QImage] = OrderedDict()
+        self._image_bytes = 0
         self._picked: str | None = None
         self._search = {"query": "", "results": {}, "flat": [], "i": -1}
         self._restricted_ok = False
@@ -289,10 +294,23 @@ class DocTab(QWidget):
     # ------------------------------------------------------------ служебное
 
     def _register_sources(self) -> None:
-        for sid, s in self.model.sources.items():
-            self.service.add_source(sid, s.name, s.data, s.password)
-        for aid, png in self.model.assets.items():
-            self.service.add_asset(aid, png)
+        self.service.sync_tab(id(self), self.model)
+        for aid in self._assets_q.keys() - self.model.assets.keys():
+            self._image_bytes -= self._assets_q.pop(aid).sizeInBytes()
+        for key in list(self._lines):
+            if key[0] not in self.model.sources:
+                del self._lines[key]
+
+    def release_resources(self) -> None:
+        self._refresh_search.stop()
+        self.view._render_timer.stop()
+        self.model.listeners.remove(self._model_changed)
+        self.model.listeners.remove(self.draft.schedule)
+        self.service.sync_tab(id(self))
+        self._lines.clear()
+        self._lines_pending.clear()
+        self._assets_q.clear()
+        self._image_bytes = 0
 
     def toast(self, msg: str) -> None:
         self.toastRequested.emit(msg)
@@ -302,15 +320,23 @@ class DocTab(QWidget):
 
     def asset_image(self, aid: str) -> QImage | None:
         img = self._assets_q.get(aid)
-        if img is None:
-            png = self.model.assets.get(aid)
-            if png is None:
-                return None
-            img = QImage.fromData(png)
+        if img is not None:
+            self._assets_q.move_to_end(aid)
+            return img
+        png = self.model.assets.get(aid)
+        if png is None:
+            return None
+        img = QImage.fromData(png)
+        size = img.sizeInBytes()
+        if 0 < size <= IMAGE_CACHE_BYTES:
+            while self._image_bytes + size > IMAGE_CACHE_BYTES:
+                self._image_bytes -= self._assets_q.popitem(last=False)[1].sizeInBytes()
             self._assets_q[aid] = img
+            self._image_bytes += size
         return img
 
     def _model_changed(self) -> None:
+        self._register_sources()
         self.titleChanged.emit()
         self.stateChanged.emit()
 
@@ -319,11 +345,22 @@ class DocTab(QWidget):
 
     # ------------------------------------------------------------ строки текста
 
+    def _cache_lines(self, key, lines):
+        self._lines_pending.discard(key)
+        if key[0] in self.model.sources:
+            self._lines[key] = lines
+            if len(self._lines) > LINE_CACHE_SIZE:
+                self._lines.popitem(last=False)
+
     def lines_cached(self, pid: str):
         ref = self.model.page_ref(pid)
         if ref is None:
             return None
-        return self._lines.get((ref["src"], ref["idx"]))
+        key = (ref["src"], ref["idx"])
+        if key in self._lines:
+            self._lines.move_to_end(key)
+            return self._lines[key]
+        return None
 
     def prefetch_lines(self, pids) -> None:
         for pid in pids:
@@ -336,12 +373,10 @@ class DocTab(QWidget):
             self._lines_pending.add(k)
 
             def done(res, k=k):
-                self._lines_pending.discard(k)
-                self._lines[k] = res[2]
+                self._cache_lines(k, res[2])
 
             def fail(msg, k=k):
-                self._lines_pending.discard(k)
-                self._lines[k] = []
+                self._cache_lines(k, [])
 
             self.service.submit("lines", k, sids=[k[0]], priority=-5, callback=done, errback=fail)
 
@@ -361,17 +396,16 @@ class DocTab(QWidget):
         k = (ref["src"], ref["idx"], hashlib.sha1(json.dumps(objs, sort_keys=True, ensure_ascii=False)
                                                   .encode()).hexdigest())
         if k in self._lines:
+            self._lines.move_to_end(k)
             return self._lines[k]
         if k not in self._lines_pending:
             self._lines_pending.add(k)
 
             def done(res, k=k):
-                self._lines_pending.discard(k)
-                self._lines[k] = res[2]
+                self._cache_lines(k, res[2])
 
             def fail(msg, k=k):
-                self._lines_pending.discard(k)
-                self._lines[k] = []
+                self._cache_lines(k, [])
 
             self.service.submit("lines", (ref["src"], ref["idx"], objs), sids=[ref["src"]], priority=-5,
                                 aids=[o["asset"] for o in objs if "asset" in o], callback=done, errback=fail)
@@ -593,7 +627,6 @@ class DocTab(QWidget):
             at = self._insert_position()
         like = self.model.pages[max(0, min(at - 1, len(self.model.pages) - 1))]["id"] if self.model.pages else None
         pid = self.model.insert_blank(at, like_pid=like)
-        self._register_sources()
         self.after_change(structure=True)
         self.view.go_to_page(self.model.page_index(pid))
 
@@ -628,7 +661,6 @@ class DocTab(QWidget):
             n += len(new)
         if n:
             self.model.commit()
-            self._register_sources()
             self.after_change(structure=True)
             self.view.go_to_page(self.model.page_index(first))
             self.toast(f"Добавлено листов: {n}")
@@ -839,7 +871,9 @@ class DocTab(QWidget):
         except Exception as e:
             QMessageBox.warning(self, "Не получилось открыть картинку", str(e))
             return
-        if dlg.exec() and dlg.result is not None:
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted and dlg.result is not None:
             png = images.to_png(dlg.result)
             it = self.library.add(png, dlg.kind(), name=os.path.splitext(os.path.basename(path))[0],
                                   width_pt=dlg.width_pt())
@@ -850,7 +884,9 @@ class DocTab(QWidget):
 
     def draw_signature(self) -> None:
         dlg = SignatureDialog(self)
-        if dlg.exec():
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted:
             img = dlg.pad.image()
             if img is None:
                 return
@@ -1112,14 +1148,16 @@ class DocTab(QWidget):
 
     def split_doc(self) -> None:
         dlg = SplitDialog(len(self.model.pages), self)
-        if not dlg.exec():
+        accepted = dlg.exec()
+        parts = dlg.parts if accepted else []
+        dlg.deleteLater()
+        if not accepted:
             return
         folder = QFileDialog.getExistingDirectory(self, "Куда сохранить части",
                                                   os.path.dirname(self.model.path or "") or self.ctx.last_dir())
         if not folder:
             return
         base = os.path.splitext(self.model.name)[0]
-        parts = dlg.parts
         existing = [ops.part_name(base, p) for p in parts if os.path.exists(os.path.join(folder, ops.part_name(base, p)))]
         if existing and QMessageBox.question(self, "Разделить", f"Файлы уже существуют ({len(existing)}), "
                                              "заменить?") != QMessageBox.Yes:

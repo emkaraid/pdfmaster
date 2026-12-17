@@ -3,7 +3,7 @@ from __future__ import annotations
 
 
 from PIL import Image
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QRadioButton, QSlider, QSpinBox, QVBoxLayout, QWidget)
@@ -87,6 +87,7 @@ class StampImportDialog(QDialog):
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(3, 50)
         self.slider.setValue(16)
+        self.slider.setAccessibleName("Порог фона")
         self.slider.setToolTip("Левее — сохраняются бледные штрихи; правее — сильнее чистится фон")
         ctl.addWidget(self.slider, 1)
         self.val = QLabel("")
@@ -117,7 +118,8 @@ class StampImportDialog(QDialog):
         opt.addWidget(rr)
         lay.addLayout(opt)
         self.info = QLabel("")
-        self.info.setStyleSheet("color: palette(mid);")
+        self.info.setWordWrap(True)
+        self.info.setProperty("role", "hint")
         lay.addWidget(self.info)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("Добавить в библиотеку")
@@ -127,6 +129,7 @@ class StampImportDialog(QDialog):
         lay.addWidget(bb)
         self._timer = QTimer(self, singleShot=True, interval=120, timeout=self._update)
         self.slider.valueChanged.connect(lambda *_: self._timer.start())
+        self.remove_bg.toggled.connect(self.slider.setEnabled)
         self.remove_bg.toggled.connect(lambda *_: self._timer.start())
         self.resize(820, 520)
         self._update()
@@ -137,6 +140,7 @@ class StampImportDialog(QDialog):
         self._update()
 
     def _update(self) -> None:
+        self._timer.stop()
         t = self.slider.value() / 100.0
         self.val.setText(f"{self.slider.value()}")
         if self.remove_bg.isChecked():
@@ -152,6 +156,11 @@ class StampImportDialog(QDialog):
             self.info.setText(f"{self.result.width} × {self.result.height} пикселей. Разрешение скана "
                               "неизвестно — размер на листе можно поменять, потянув за угол.")
 
+    def accept(self) -> None:
+        if self._timer.isActive():
+            self._update()
+        super().accept()
+
     def width_pt(self) -> float | None:
         if self.result is None or not self.dpi:
             return None
@@ -162,6 +171,8 @@ class StampImportDialog(QDialog):
 
 
 class SignaturePad(QWidget):
+    hasInk = Signal(bool)
+
     def __init__(self):
         super().__init__()
         self.setMinimumSize(560, 220)
@@ -173,10 +184,14 @@ class SignaturePad(QWidget):
 
     def clear(self) -> None:
         self.strokes = []
+        self.hasInk.emit(False)
         self.update()
 
     def mousePressEvent(self, e) -> None:
+        if e.button() != Qt.LeftButton:
+            return
         self.strokes.append([e.position()])
+        self.hasInk.emit(True)
         self.update()
 
     def mouseMoveEvent(self, e) -> None:
@@ -232,8 +247,9 @@ class SignatureDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Нарисовать подпись")
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("Распишитесь мышью или на трекпаде (с нажатием). Линию на образце не обязательно "
-                             "соблюдать."))
+        hint = QLabel("Распишитесь мышью или на трекпаде (с нажатием). Линию на образце не обязательно соблюдать.")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
         self.pad = SignaturePad()
         lay.addWidget(self.pad, 1)
         row = QHBoxLayout()
@@ -245,6 +261,7 @@ class SignatureDialog(QDialog):
             row.addWidget(b)
         row.addWidget(QLabel("Толщина:"))
         self.thick = QSlider(Qt.Horizontal)
+        self.thick.setAccessibleName("Толщина линии")
         self.thick.setRange(10, 60)
         self.thick.setValue(26)
         self.thick.valueChanged.connect(lambda v: self._thick(v))
@@ -255,6 +272,8 @@ class SignatureDialog(QDialog):
         row.addWidget(clr)
         lay.addLayout(row)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setEnabled(False)
+        self.pad.hasInk.connect(bb.button(QDialogButtonBox.Ok).setEnabled)
         bb.button(QDialogButtonBox.Ok).setText("Добавить в библиотеку")
         bb.button(QDialogButtonBox.Cancel).setText("Отмена")
         bb.accepted.connect(self.accept)
@@ -280,12 +299,17 @@ class SplitDialog(QDialog):
         lay.addWidget(QLabel(f"В документе листов: {count}. Каждая часть сохранится отдельным файлом."))
         self.by_ranges = QRadioButton("По диапазонам:")
         self.ranges = QLineEdit()
-        self.ranges.setPlaceholderText("например: 1-3, 4-7, 8-конец")
+        self.ranges.setPlaceholderText("например: 1-3, 4-конец")
+        self.ranges.setAccessibleName("Диапазоны листов")
         self.by_n = QRadioButton("Каждые N листов:")
         self.n = QSpinBox()
         self.n.setRange(1, max(1, count))
         self.n.setValue(1)
+        self.n.setAccessibleName("Листов в каждой части")
         self.by_ranges.setChecked(True)
+        self.ranges.textEdited.connect(lambda _: self.by_ranges.setChecked(True))
+        self.n.valueChanged.connect(lambda _: self.by_n.setChecked(True))
+        self.n.lineEdit().textEdited.connect(lambda _: self.by_n.setChecked(True))
         r1 = QHBoxLayout()
         r1.addWidget(self.by_ranges)
         r1.addWidget(self.ranges, 1)
@@ -295,7 +319,12 @@ class SplitDialog(QDialog):
         r2.addStretch(1)
         lay.addLayout(r1)
         lay.addLayout(r2)
+        self.ranges.setFocus()
         self.err = QLabel("")
+        self.err.setTextFormat(Qt.PlainText)
+        self.err.setWordWrap(True)
+        self.ranges.textChanged.connect(self.err.clear)
+        self.by_n.toggled.connect(self.err.clear)
         self.err.setStyleSheet("color: #c0262d;")
         lay.addWidget(self.err)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -314,6 +343,8 @@ class SplitDialog(QDialog):
             else:
                 self.parts = ops.every_n(self.count, self.n.value())
         except ValueError as e:
-            self.err.setText(str(e))
+            self.err.setText(self.err.fontMetrics().elidedText(str(e), Qt.ElideMiddle, self.err.width()))
+            self.err.setToolTip(str(e))
+            self.ranges.setFocus()
             return
         self.accept()

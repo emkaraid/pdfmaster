@@ -32,6 +32,11 @@ class WrongPassword(Exception):
 
 
 A4 = (595.276, 841.89)
+HISTORY_LIMIT = 300
+
+
+def asset_ids(objs: dict) -> set[str]:
+    return {o["asset"] for items in objs.values() for o in items if "asset" in o}
 
 
 class Source:
@@ -106,6 +111,8 @@ class DocModel:
         self.pages: list[dict] = []           # {'id','src','idx','rot'}
         self.objs: dict[str, list[dict]] = {}  # page id -> [obj]
         self._hist: list[str] = []
+        # Индекс ссылок параллелен снимкам, чтобы при вытеснении не разбирать весь JSON.
+        self._refs: list[tuple[set[str], set[str]]] = []
         self._hi = -1
         self._saved_snapshot: str | None = None
         self._initial: str = ""
@@ -234,24 +241,49 @@ class DocModel:
     def _snap(self) -> str:
         return json.dumps({"pages": self.pages, "objs": self.objs}, ensure_ascii=False)
 
+    def _snapshot_refs(self):
+        return {p["src"] for p in self.pages}, asset_ids(self.objs)
+
+    def _prune(self) -> None:
+        # Главный PDF нужен для сборки даже после удаления всех его листов.
+        unused_sources = self.sources.keys() - {self.main}
+        unused_assets = set(self.assets)
+        for sids, aids in self._refs:
+            unused_sources.difference_update(sids)
+            unused_assets.difference_update(aids)
+            if not unused_sources and not unused_assets:
+                return
+        for aid in unused_assets:
+            del self.assets[aid]
+        for sid in unused_sources:
+            self.sources.pop(sid).doc.close()
+
     def reset_history(self, *, saved: bool = True) -> None:
         s = self._snap()
         self._hist = [s]
+        self._refs = [self._snapshot_refs()]
         self._hi = 0
         self._saved_snapshot = s if saved else None
         self._initial = s if saved else ""
+        self._prune()
+        self._notify()
 
     def commit(self) -> None:
         s = self._snap()
         if self._hist and self._hist[self._hi] == s:
             return
-        self._hist = self._hist[: self._hi + 1]
+        branch = self.can_redo()
+        del self._hist[self._hi + 1:]
+        del self._refs[self._hi + 1:]
         self._hist.append(s)
-        self._hi += 1
-        if len(self._hist) > 300:
-            drop = len(self._hist) - 300
-            self._hist = self._hist[drop:]
-            self._hi -= drop
+        self._refs.append(self._snapshot_refs())
+        drop = max(0, len(self._hist) - HISTORY_LIMIT)
+        if drop:
+            del self._hist[:drop]
+            del self._refs[:drop]
+        self._hi = len(self._hist) - 1
+        if branch or drop:
+            self._prune()
         self._notify()
 
     def _load(self, s: str) -> None:

@@ -169,3 +169,70 @@ def test_scan_bounded_work_buffer_and_preview(tmp_path):
     assert all(Image.open(io.BytesIO(png)).size == patch.size for png in scan_patch.compare(patch, a))
     obj.update(limit=1., plain=True, soft=0.)
     assert scan_patch.render(obj, a)[1] == r
+
+
+@pytest.mark.parametrize("dy", [-14, 0, 14])
+def test_sloping_form_keeps_line_and_caption(dy):
+    import numpy as np
+    from pdfmaster.core import scan_patch
+    w, h = 1040, 134
+    img = Image.new("RGB", (w, h), "#cccccc")
+    draw = ImageDraw.Draw(img)
+    face = ImageFont.truetype(fonts.family_file("serif", italic=True), 57)
+    draw.text((97, 63), "Пример документа", font=face, anchor="ls", fill="#181818")
+    draw.line((0, 78, 881, 78), fill="black", width=4)
+    draw.text((166, 108), "(название поля)", anchor="ls",
+              font=ImageFont.truetype(fonts.family_file("serif"), 27), fill="#252525")
+    offsets = scan._offsets(w, dy)
+    y = np.arange(h)[:, None] - offsets
+    sloped = Image.fromarray(np.asarray(img)[y.clip(0, h-1), np.arange(w)])
+    info = scan.analyze(sloped)
+    assert abs(info["slope"]*h - dy) <= 3
+    assert .46 < info["bounds"][1] < .6
+    assert "название" not in info["recognized"].lower()
+    scan_patch.prepare(sloped, w, info)
+    for plain in (False, True):
+        obj = dict(angle=0, selection=[0, 0, w, h], fit=info["style"], ink=info["ink"],
+                   text="Образец", color="#201818", slope=info["slope"], bounds=info["bounds"],
+                   percent=100, limit=1., align="left", plain=plain, soft=.018)
+        patch, _, _ = scan_patch.render(obj, info)
+        assert np.array_equal(np.asarray(patch)[y >= 76], np.asarray(sloped)[y >= 76])
+        assert not np.array_equal(np.asarray(patch)[y < 65], np.asarray(sloped)[y < 65])
+
+
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_scan_caption_searchable(tmp_path, angle):
+    from pdfmaster.core import scan_patch
+    path = tmp_path / "input.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=400, height=400)
+        m = fitz.Matrix(1, 1).prerotate(-angle)
+        box = fitz.Rect(100, 100, 300, 300)*m
+        for txt, y in (("FIELD", 65), ("LABEL", 149)):
+            page.insert_text((box.tl+fitz.Point(20, y))*~m, txt, fontsize=18,
+                             rotate=-angle, render_mode=3)
+        doc.save(path)
+    model = DocModel.open(str(path))
+    asset = model.add_asset(scan_patch.encode(sample()))
+    obj = dict(t="scan", asset=asset, selection=[100, 100, 300, 300], rect=[100, 100, 300, 300],
+               angle=angle, bounds=[0, .5], slope=.06, ink=[.1, .2, .8, .36], fit={},
+               limit=1., align="left", text="New", percent=100)
+    model.add_obj(model.pages[0]["id"], obj)
+    dest = tmp_path / "result.pdf"
+    saver.save(model.sources, model.job_state(), model.assets, str(dest))
+    with fitz.open(dest) as doc:
+        text = doc[0].get_text()
+        assert "LABEL" in text and "FIELD" not in text and "New" in text
+
+
+def test_mixed_identifier_readings_are_separate(monkeypatch):
+    answers = iter(["Блок-123", "Блок-125", "Block-123"])
+    monkeypatch.setattr(scan, "recognize", lambda *_: next(answers))
+    reads, latin = scan._read(Image.new("L", (1200, 40)), ruled=True)
+    assert reads == ["Блок-123", "Блок-125"] and latin == "Block-123"
+
+
+def test_failed_second_pass_preserves_first_reading(monkeypatch):
+    values = iter(["Пример"])
+    monkeypatch.setattr(scan, "recognize", lambda *_: next(values))
+    assert scan._read(Image.new("L", (180, 40)), ruled=True) == (["Пример"], "")

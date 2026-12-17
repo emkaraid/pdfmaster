@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from functools import lru_cache
 
 import numpy as np
@@ -12,30 +13,126 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from . import fonts
 
 
-def recognize(image: Image.Image) -> str:
+def recognize(image: Image.Image, height=48, language="rus+eng") -> str:
     """Распознаётся только рамка. Нет обращения к сети или записи файла на диск."""
     gray = ImageOps.autocontrast(image.convert("L"), cutoff=1)
-    # Убираем узкие обрывки соседних символов у края, отделённые полем.
-    # Меняется только копия для OCR. Область замены остаётся видна целиком.
-    gray = gray.copy()
-    cols = np.asarray(gray).min(axis=0)
-    margin = max(1, round(gray.width * .012))
-    for edge in (False, True):
-        pixels = cols[::-1] if edge else cols
-        if pixels[0] < 145:
-            i = next((k for k in range(1, margin + 1) if k < len(pixels) and pixels[k] > 170), None)
-            if i and i + 2 < len(pixels) and min(pixels[i:i+3]) > 170:
-                x = gray.width - i if edge else 0
-                gray.paste(255, (x, 0, x + i, gray.height))
-    scale = min(3, (92 if gray.width < .7 * gray.height else 80) / gray.height, 2400 / gray.width)
+    scale = min(3., height / gray.height, 2700 / gray.width)
     gray = gray.resize((max(1, round(gray.width * scale)), max(1, round(gray.height * scale))),
                        Image.Resampling.LANCZOS)
-    gray = ImageOps.expand(gray, 22, fill=255).convert('RGB')
+    gray = ImageOps.expand(gray, 16, fill=255).convert("RGB")
     pix = fitz.Pixmap(fitz.csRGB, gray.width, gray.height, gray.tobytes(), False)
     pix.set_dpi(300, 300)
-    data = pix.pdfocr_tobytes(language="rus+eng", tessdata=os.path.join(fonts.resource_dir(), "tessdata"))
+    data = pix.pdfocr_tobytes(language=language, tessdata=os.path.join(fonts.resource_dir(), "tessdata"))
     with fitz.open(stream=data, filetype="pdf") as doc:
         return " ".join(doc[0].get_text().split())
+
+
+def _read(crop, ruled):
+    """Не более трёх проходов, без словаря фамилий и подмены похожих символов."""
+    wide = crop.width > 25*crop.height
+    tries = [(48, "rus+eng"), (38, "rus"), (60, "rus+eng")]
+    if ruled:
+        tries = [(42, "rus"), (70, "rus"), (48, "rus+eng")]
+        if wide:
+            tries = [(42, "rus"), (38, "rus+eng")]
+    candidates = []
+    for height, lang in tries:
+        try:
+            value = recognize(crop, height, lang)
+        except Exception:
+            continue
+        if not any(c.isalnum() for c in value):
+            continue
+        if value in candidates:
+            break
+        candidates.append(value)
+        if not ruled:
+            break
+    # Для технических обозначений показываем ещё и латинское прочтение.
+    # Его нельзя автоматически подставлять в русские названия.
+    alternative = ""
+    if wide and candidates and len(tries) < 3 and re.search(r"\w[-/]\w", candidates[0]):
+        try:
+            alternative = recognize(crop, 40, "eng")
+        except Exception:
+            pass
+    return candidates, alternative
+
+
+def _line_bands(dark):
+    """Ищем линейки по непрерывности штриха. Угол измеряем на ограниченной выборке."""
+    h, w = dark.shape
+    if w < max(32, h) or h < 10:
+        return 0, []
+    # Столбцы выборки не зависят от размера исходного PDF.
+    xs = np.linspace(0, w-1, min(240, w)).astype(int)
+    sample = dark[:, xs]
+    mid = xs / max(1, w-1) - .5
+    ys = np.arange(h)[:, None]
+    indexes = np.arange(len(xs))
+    span = round(min(.04*w, .42*h))
+    best = None
+    for dy in range(-span, span+1):
+        y = ys + np.rint(dy*mid).astype(int)
+        strip = sample[y.clip(0, h-1), indexes] & (y >= 0) & (y < h)
+        # Буквы дают высокую плотность, но много разрывов.
+        coverage = strip.mean(axis=1)
+        gaps = np.count_nonzero(strip[:, 1:] != strip[:, :-1], axis=1)
+        score = coverage - .028*gaps
+        peak = int(score.argmax())
+        rank = score[peak] + .08*np.maximum(score, 0).sum() - .001*abs(dy)
+        if best is None or rank > best[0]:
+            best = rank, dy, score, coverage
+    _, dy, score, coverage = best
+    hits = np.where(score > .49)[0]
+    if not hits.size:
+        return 0, []
+    bands = []
+    for group in np.split(hits, np.flatnonzero(np.diff(hits) > 2)+1):
+        a, b = int(group[0]), int(group[-1])+1
+        while a > 0 and coverage[a-1] > .55 and score[a-1] > .22:
+            a -= 1
+        while b < h and coverage[b] > .55 and score[b] > .22:
+            b += 1
+        if b-a <= max(3, .15*h):
+            bands.append((a, b))
+    return (dy if bands else 0), bands
+
+
+def _offsets(w, dy):
+    return np.rint(np.linspace(-.5*dy, .5*dy, w)).astype(int)
+
+
+def _line_window(dark, bands):
+    """Выбираем основную строку. Мелкие пояснения за чертой остаются на бланке."""
+    h, w = dark.shape
+    profile = dark.mean(axis=1)
+    cuts = [(0, 0), *bands, (h, h)]
+    options = []
+    for (_, start), (end, _) in zip(cuts, cuts[1:]):
+        if end-start < 4:
+            continue
+        # Убираем размытый край линейки до ближайшего просвета.
+        radius = max(2, round(.06*h))
+        if start:
+            start += int(profile[start:min(start+radius, end)].argmin())
+        if end < h:
+            a = max(start, end-radius)
+            end = a + int(profile[a:end].argmin())+1
+        active = np.where(profile[start:end] > .002)[0]+start
+        if not active.size:
+            continue
+        # Несколько строк попали в рамку даже без общей разделительной линии.
+        parts = np.split(active, np.flatnonzero(np.diff(active) > max(3, h*.07))+1)
+        for i, part in enumerate(parts):
+            y0, y1 = int(part[0]), int(part[-1])+1
+            if y1-y0 < 3:
+                continue
+            lo = start if not i else (int(parts[i-1][-1])+y0)//2+1
+            hi = end if i+1 == len(parts) else (y1+int(parts[i+1][0]))//2
+            weight = 1 - .75*abs((y1+y0)/h-1)
+            options.append((profile[y0:y1].sum()*weight, lo, hi))
+    return max(options)[1:] if options else (0, h)
 
 
 def _rules(dark):
@@ -58,59 +155,68 @@ def _ink(image):
 def analyze(image: Image.Image) -> dict:
     rgb = np.asarray(image.convert("RGB"))
     lum, paper, contrast, dark = _ink(image)
-    rows, cols = _rules(dark)
     h, w = dark.shape
-    # Иногда в рамку попадает подпись под линией. Не включаем её в OCR.
-    lo, hi = 0, h
-    for y in np.flatnonzero(rows):
-        if y < h / 2:
-            lo = max(lo, int(y)+1)
-        else:
-            hi = min(hi, int(y))
-    # Граница линейки бывает размытой. Отделяем её по просвету под строкой.
-    margin = max(2, round(.055*h))
-    if hi < h or dark[-1].mean() > .06:
-        start = max(lo, hi-margin)
-        profile = dark[start:hi].mean(axis=1)
-        if profile.size and profile.min() < .03:
-            # При сжатии просвет может содержать отдельные тёмные пиксели.
-            hi = start + int(profile.argmin()) + 1
-    dark[:lo] = dark[hi:] = False
+    _, cols = _rules(dark)
+    dy, bands = _line_bands(lum < paper - max(23, contrast*.31))
     dark[:, cols] = False
+    offsets = _offsets(w, dy)
+    if dy:
+        y = np.arange(h)[:, None]+offsets
+        lum = np.where((y >= 0) & (y < h), lum[y.clip(0,h-1), np.arange(w)], int(paper))
+        dark = lum < paper - max(28., contrast*.45)
+        dark[:, cols] = False
+    lo, hi = _line_window(dark, bands)
+    dark[:lo] = dark[hi:] = False
     ys, xs = np.nonzero(dark)
     ink = [.03, .1, .97, .9]
-    style, text = {}, ""
+    style, text, uncertain, alternatives = {}, "", True, []
     if len(xs) >= 5:
-        ink = [float(xs.min()/w), float(ys.min()/h),
-               float((xs.max()+1)/w), float((ys.max()+1)/h)]
-        crop = image.crop((0, lo, w, hi))
-        if cols.any():
-            mask = Image.fromarray(np.broadcast_to(cols, (hi-lo, w)))
-            crop.paste((int(paper),)*3, mask=mask)
-        try:
-            # Вблизи линейки JPEG-ореолы иногда распознаются как пунктуация.
-            # Бинаризация нужна только для OCR, форму букв измеряем на оригинале.
-            if hi < h or lo:
-                text = recognize(Image.fromarray((~dark[lo:hi]).astype("uint8")*255))
-            if not text:
-                text = recognize(crop)
-        except Exception:
-            pass  # Ручной ввод доступен без OCR.
-        try:
-            style = suggest_style(crop, text)
-        except (ValueError, OSError):
-            pass
-        # Оценка ширины перехода от чернил к бумаге по краям штрихов.
-        edge = np.abs(np.diff(lum[lo:hi].astype(np.int16), axis=1))
+        x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()+1), int(ys.max()+1)
+        ink = [x0/w, y0/h, x1/w, y1/h]
+        # На кончиках длинной линейки остаются отдельные пиксели.
+        # Отделяем их только в проекции для OCR, не обрезая точки и запятые.
+        if bands:
+            occupied = dark[y0:y1].sum(axis=0)
+            valid = np.flatnonzero(occupied > max(1, .085*(y1-y0)))
+            if len(valid):
+                pad = round(.1*(y1-y0))
+                x0, x1 = max(x0, int(valid[0])-pad), min(x1, int(valid[-1])+pad+1)
+                ink[0], ink[2] = x0/w, x1/w
+        trimmed = lum[y0:y1].copy()
+        trimmed[:, cols] = int(paper)
+        trimmed = trimmed[:, x0:x1]
+        crop = Image.fromarray(trimmed)
+        ocr = Image.fromarray(np.clip((trimmed.astype(float)-paper)*300/contrast+255,0,255).astype("uint8"))
+        candidates, latin = _read(ocr, bool(bands))
+        if candidates:
+            text = candidates[0]
+            uncertain = len(candidates) > 1 or len(text) > 35 or bool(latin)
+            try:
+                # На коротких фрагментах выбираем чтение по совпадению
+                # силуэта с оригиналом, включая инициал и форму первой буквы.
+                ranked = []
+                on_rule = bool(bands) and hi-y1 < .07*h
+                for candidate in candidates if len(text) <= 35 else candidates[:1]:
+                    metrics = suggest_style(crop, candidate, ruled=on_rule)
+                    error = metrics.pop("_error", 1.)
+                    ranked.append((error, candidate, metrics))
+                _, text, style = min(ranked, key=lambda row: row[0])
+            except (ValueError, OSError):
+                pass
+            alternatives = [v for v in candidates if v != text]
+            if latin and latin not in candidates:
+                alternatives.append(latin)
+        edge = np.abs(np.diff(trimmed.astype(np.int16), axis=1))
         grad = edge[edge > contrast*.045]
         if grad.size:
             style["soft"] = float(np.clip(.4*contrast/np.percentile(grad, 96), .45, h*.045))
-        color = np.percentile(rgb[dark], 3, axis=0)
+        color = np.percentile(rgb[ys+offsets[xs], xs], 3, axis=0)
         style["color"] = "#%02x%02x%02x" % tuple(map(int, color))
-    paper_rgb = np.median(rgb[lum >= paper], axis=0)
-    return dict(ink=ink, style=style, recognized=text, bounds=[lo/h, hi/h],
-                paper="#%02x%02x%02x" % tuple(map(int, paper_rgb)),
-                tones=paper_tones(rgb, dark))
+    original = np.asarray(image.convert("L"))
+    paper_rgb = np.median(rgb[original >= paper], axis=0)
+    return dict(ink=ink, style=style, recognized=text, bounds=[lo/h, hi/h], slope=dy/h,
+                uncertain=uncertain, alternatives=alternatives, paper="#%02x%02x%02x" % tuple(map(int, paper_rgb)),
+                tones=paper_tones(rgb, original < paper - max(28., contrast*.45)))
 
 
 @lru_cache(maxsize=12)
@@ -173,9 +279,9 @@ def _face(path):
     return ImageFont.truetype(path, 84, layout_engine=ImageFont.Layout.BASIC)
 
 
-def suggest_style(image, text):
+def suggest_style(image, text, ruled=False):
     """Сравним силуэты и пропорции строки для четырёх семейств и начертаний."""
-    if not text or len(text) > 80:
+    if not text or len(text) > 160:
         return {}
     lum, paper, contrast, dark = _ink(image)
     bounds = Image.fromarray(dark).getbbox()
@@ -187,6 +293,17 @@ def suggest_style(image, text):
         return {}
     alpha = np.clip((paper-lum[y0:y1, x0:x1])/contrast, 0, 1)
     sample = np.asarray(Image.fromarray(alpha.astype("float32")).resize((256, 52)))
+    # Наклон штрихов по сдвигу двух горизонтальных полос. На длинной
+    # строке ошибка OCR сдвигает буквы, но не меняет наклон оригинала.
+    slant = None
+    if w >= h*3 and h >= 16:
+        step = round(h*.25)
+        upper = alpha[round(h*.2):round(h*.7)]
+        lower = alpha[round(h*.2)+step:round(h*.7)+step]
+        shifts = range(-round(step*.4), round(step*.4)+1)
+        shift = min(shifts, key=lambda dx: np.mean((upper-np.roll(lower, dx, axis=1))**2))
+        if abs(shift) <= .34*step:
+            slant = shift >= .12*step
     scores = []
     for family in ("serif", "sans", "ptserif", "ptsans"):
         for bold in (False, True):
@@ -200,17 +317,27 @@ def suggest_style(image, text):
                 roi = test.getbbox()
                 if not roi:
                     continue
+                # На подчёркнутой строке нижние выносные элементы часто
+                # сливаются с линией. Сравниваем и силуэт до базовой линии.
+                baseline = -y-roi[1]
                 test = test.crop(roi)
-                ratio = test.width * h / (test.height * w)
-                values = np.asarray(test.resize(sample.shape[::-1]), dtype=np.float32)/255
-                score = (np.mean(np.abs(sample-values)) + .3*abs(math.log(ratio)) +
-                         .45*abs(np.mean(sample)-np.mean(values)))
-                scores.append((score, family, bold, italic, (-y-roi[1])/test.height,
-                               84/test.height, 1/ratio))
+                heights = [test.height]
+                if ruled and 0 < baseline < test.height*.95:
+                    heights.append(baseline+2)
+                for height in heights:
+                    ratio = test.width * h / (height * w)
+                    glyphs = test.crop((0, 0, test.width, height))
+                    values = np.asarray(glyphs.resize(sample.shape[::-1]), dtype=np.float32)/255
+                    score = (np.mean(np.abs(sample-values)) + .3*abs(math.log(ratio)) +
+                             .45*abs(np.mean(sample)-np.mean(values)))
+                    if slant is not None and slant != italic:
+                        score += .09
+                    scores.append((score, family, bold, italic, baseline/height,
+                                   84/height, 1/ratio))
     if not scores:
         return {}
-    _, family, bold, italic, baseline, em, stretch = min(scores)
-    return dict(family=family, bold=bold, italic=italic, baseline=baseline, em=em,
+    error, family, bold, italic, baseline, em, stretch = min(scores)
+    return dict(_error=float(error), family=family, bold=bold, italic=italic, baseline=baseline, em=em,
                 stretch=max(.89, min(1.11, stretch)))
 
 
