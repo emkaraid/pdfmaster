@@ -660,3 +660,86 @@ def test_updater_already_installed(ui, monkeypatch):
     monkeypatch.setattr(updates.QMessageBox, "information", lambda *args: notices.append(args[-1]))
     updater._checked({"version": "1.3.1"}, None)
     assert "установлена 1.3.1" in notices[0] and "1.2.3" in notices[0]
+
+
+def test_scan_edit_preview_copy_and_cancel(ui, tmp_path, monkeypatch):
+    from PySide6.QtCore import QPointF, Qt, QTimer
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from pdfmaster.ui.scan_dialog import ScanDialog
+    from tests.test_scan import fixture
+    app, _, win = ui
+    source = tmp_path / "test-scan.pdf"
+    model = fixture(source)
+    raw = source.read_bytes()
+    tab = win.add_tab(model)
+    win.set_mode("scan")
+    view = tab.view
+    assert pump(app, until=lambda: all(it.base is not None for it, _ in view.visible_pages(0)))
+    page = view.page_item_at_index(0)
+    def pos(x, y):
+        return view.mapFromScene(page.mapToScene(QPointF(x, y)))
+    found = []
+    def submit():
+        dlg = app.activeModalWidget()
+        if isinstance(dlg, ScanDialog):
+            if dlg.info is None and not dlg.original.toolTip():
+                return
+            found.append((dlg.edit.text(), dlg.result.pixmap().isNull()))
+            dlg.edit.setText("Номер 7")
+            dlg.accept()
+            if dlg.isVisible():
+                dlg.reject()
+    timer = QTimer()
+    timer.timeout.connect(submit)
+    timer.start(50)
+    QTest.mousePress(view.viewport(), Qt.LeftButton, Qt.NoModifier, pos(20, 40))
+    QTest.mouseMove(view.viewport(), pos(112, 100))
+    QTest.mouseRelease(view.viewport(), Qt.LeftButton, Qt.NoModifier, pos(112, 100))
+    timer.stop()
+    assert found == [("12345", False)]
+    assert tab._needs_scan_copy()
+    tab.undo()
+    assert not tab._needs_scan_copy()
+    tab.redo()
+    QTimer.singleShot(100, lambda: app.activeModalWidget().reject() if app.activeModalWidget() else None)
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, pos(42, 60))
+    assert len(model.page_objs(page.pid)) == 1
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: None)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(source), ""))
+    tab.save()
+    assert model.dirty and source.read_bytes() == raw
+    dest = tmp_path / "copy.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(dest), ""))
+    tab.save()
+    assert pump(app, until=lambda: not tab._saving)
+    with fitz.open(dest) as doc:
+        assert "Номер 7" in doc[0].get_text()
+    assert not tab._needs_scan_copy() and source.read_bytes() == raw
+    win.set_mode("select")
+    win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_edit_routes_to_scan_and_escape_cancels_drag(ui, tmp_path):
+    from PySide6.QtCore import Qt, QPointF
+    from PySide6.QtTest import QTest
+    from tests.test_scan import fixture
+    app, _, win = ui
+    model = fixture(tmp_path / "hidden.pdf")
+    tab = win.add_tab(model)
+    win.set_mode("edit")
+    view = tab.view
+    page = view.page_item_at_index(0)
+    assert pump(app, until=lambda: tab.lines_cached(page.pid) is not None)
+    a = view.mapFromScene(page.mapToScene(QPointF(41, 72)))
+    b = view.mapFromScene(page.mapToScene(QPointF(83, 91)))
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.NoModifier, a)
+    assert tab.mode == "scan" and not view.editing
+    QTest.mousePress(view.viewport(), Qt.LeftButton, Qt.NoModifier, a)
+    QTest.mouseMove(view.viewport(), b)
+    QTest.keyClick(view, Qt.Key_Escape)
+    assert view.rubber is None
+    QTest.mouseRelease(view.viewport(), Qt.LeftButton, Qt.NoModifier, b)
+    assert not model.dirty
+    win.set_mode("select")
+    win.close_tab(win.tabs.indexOf(tab))

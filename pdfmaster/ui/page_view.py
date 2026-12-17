@@ -558,6 +558,7 @@ class PageView(QGraphicsView):
 
     def rebuild(self) -> None:
         """Пересоздаёт листы по модели, сохраняя готовые картинки."""
+        self._cancel_rubber()
         self.finish_edit(True)
         old = self.items_by_pid
         sc = self.scene()
@@ -873,7 +874,13 @@ class PageView(QGraphicsView):
 
     # ------------------------------------------------------------ режимы
 
+    def _cancel_rubber(self):
+        if self.rubber is not None:
+            self.scene().removeItem(self.rubber)
+            self.rubber = self.rubber_start = None
+
     def set_mode(self, mode: str) -> None:
+        self._cancel_rubber()
         self.finish_edit(True)
         self._clear_tsel()
         self.mode = mode
@@ -891,7 +898,7 @@ class PageView(QGraphicsView):
 
     def mode_cursor(self):
         return {"select": Qt.OpenHandCursor, "measure": Qt.CrossCursor, "edit": Qt.IBeamCursor, "addtext": Qt.IBeamCursor,
-                "erase": Qt.CrossCursor, "stamp": Qt.CrossCursor}.get(self.mode, Qt.ArrowCursor)
+                "scan": Qt.CrossCursor, "erase": Qt.CrossCursor, "stamp": Qt.CrossCursor}.get(self.mode, Qt.ArrowCursor)
 
     # ------------------------------------------------------------ выделение
 
@@ -986,6 +993,14 @@ class PageView(QGraphicsView):
                 return it, lp
         return None, QPointF()
 
+    def _start_rubber(self, page, lp):
+        self._cancel_rubber()
+        self.rubber_start = (page, lp)
+        self.rubber = QGraphicsRectItem(QRectF(lp, lp), page)
+        self.rubber.setPen(QPen(QColor(214, 69, 47), 0, Qt.DashLine))
+        self.rubber.setBrush(QColor(214, 69, 47, 30))
+        self.rubber.setZValue(30)
+
     def mousePressEvent(self, e) -> None:
         if self.editing is not None:
             ed = self.editing.editor
@@ -998,7 +1013,7 @@ class PageView(QGraphicsView):
             super().mousePressEvent(e)
             return
         item = self.itemAt(e.position().toPoint())
-        if isinstance(item, ObjItem) and self.mode not in ("erase", "measure"):
+        if isinstance(item, ObjItem) and self.mode not in ("erase", "measure", "scan"):
             super().mousePressEvent(e)
             return
         page, lp = self._page_at(e.position().toPoint())
@@ -1010,15 +1025,27 @@ class PageView(QGraphicsView):
                 self._clear_tsel()
                 self._start_pan(e)
             return
+        if self.mode in ("edit", "scan"):
+            pt = fitz.Point(*page.to_unrot(lp))
+            for obj in reversed(self.model.page_objs(page.pid)):
+                if obj["t"] == "scan" and pt in fitz.Rect(obj["rect"]):
+                    self.tab.scan_dialog(page, obj["rect"], obj)
+                    return
         if self.mode == "edit":
             ln = self.line_at(page, lp)
-            if ln is not None:
+            if ln is not None and any(span.get("alpha", 255) for span in ln["spans"]):
                 self.start_line_edit(page, ln, lp)
             else:
                 self.select(None)
-                if self.tab.lines_cached(page.pid) == []:
-                    self.tab.toast("На этом листе нет текстового слоя (похоже на скан). Используйте «Удалить "
-                                   "область» и «Добавить текст».")
+                if ln is not None or self.tab.lines_cached(page.pid) == []:
+                    self.tab.ctx.request_mode("scan")
+                    self.tab.toast("Это скан. Обведите рамкой слово или цифры для замены")
+                elif self.tab.lines_cached(page.pid) is not None:
+                    return
+                else:
+                    self.tab.prefetch_lines([page.pid])
+                    self.tab.toast("Проверяю текст. Для изображения выберите «Скан»")
+                self._start_rubber(page, lp)
             return
         if self.mode == "addtext":
             self.start_new_text(page, lp)
@@ -1030,6 +1057,10 @@ class PageView(QGraphicsView):
                 self.select(None)
                 self.tab.toast("Выберите подпись или печать справа, затем кликните на лист")
             return
+        if self.mode == "scan":
+            self.select(None)
+            self._start_rubber(page, lp)
+            return
         if self.mode == "erase":
             hit = None
             for it in self.erase_items:
@@ -1039,11 +1070,7 @@ class PageView(QGraphicsView):
                 self.select(hit)
                 return
             self.select(None)
-            self.rubber_start = (page, lp)
-            self.rubber = QGraphicsRectItem(QRectF(lp, lp), page)
-            self.rubber.setPen(QPen(QColor(214, 69, 47), 0, Qt.DashLine))
-            self.rubber.setBrush(QColor(214, 69, 47, 30))
-            self.rubber.setZValue(30)
+            self._start_rubber(page, lp)
             return
         if self.mode == "measure":
             self.tab.measure_click(page, lp, e)
@@ -1225,12 +1252,23 @@ class PageView(QGraphicsView):
             self._tsel_drag = False
             return
         if self.rubber is not None:
-            page, _ = self.rubber_start
+            page, start = self.rubber_start
+            end = page.mapFromScene(self.mapToScene(e.position().toPoint()))
+            end = QPointF(min(max(end.x(), 0), page.w), min(max(end.y(), 0), page.h))
+            self.rubber.setRect(QRectF(start, end).normalized())
             r = self.rubber.rect()
-            self.scene().removeItem(self.rubber)
-            self.rubber = None
+            self._cancel_rubber()
             if r.width() > 2 and r.height() > 2:
                 rr = fitz.Rect(r.left(), r.top(), r.right(), r.bottom()) * page.Dinv
+                if self.mode in ("scan", "edit"):
+                    if self.mode == "edit":
+                        self.tab.ctx.request_mode("scan")
+                    if any(o["t"] == "scan" and fitz.Rect(o["rect"]).intersects(rr)
+                           for o in self.model.page_objs(page.pid)):
+                        self.tab.toast("Рамки пересекаются. Нажмите на существующую замену, чтобы её изменить")
+                        return
+                    self.tab.scan_dialog(page, rr)
+                    return
                 o = self.model.add_obj(page.pid, {"t": "erase", "rect": [rr.x0, rr.y0, rr.x1, rr.y1], "white": self.tab.erase_white_default})
                 self.tab.after_change(pages=[page.pid])
                 self.select(o["id"])
@@ -1290,6 +1328,9 @@ class PageView(QGraphicsView):
             self.tab.measure.cancel()
             return
         if e.key() == Qt.Key_Escape:
+            if self.rubber is not None:
+                self._cancel_rubber()
+                return
             if self.selected:
                 self.select(None)
             elif self.mode != "select":

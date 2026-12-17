@@ -72,7 +72,7 @@ def _uses_substitute_fonts(state: dict, page_ids=None) -> bool:
         if page_ids is not None and pid not in page_ids:
             continue
         for o in lst:
-            if o.get("t") in ("edit", "text"):
+            if o.get("t") in ("edit", "text", "scan"):
                 return True
     return False
 

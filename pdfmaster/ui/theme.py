@@ -120,6 +120,9 @@ def stylesheet() -> str:
     t = tokens()
     up, down = _chevron_png(t["text2"], True), _chevron_png(t["text2"], False)
     return f"""
+QLabel#scanPreview {{
+    background: {t['surface2']}; color: {t['text2']}; border: 1px solid {t['border']}; border-radius: 8px;
+}}
 QDialog#optimizeDialog QTableWidget {{
     background: {t['surface']}; alternate-background-color: {t['surface2']}; color: {t['text']};
     border: 1px solid {t['border']}; border-radius: 8px; padding: 5px;

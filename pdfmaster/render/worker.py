@@ -121,6 +121,20 @@ class Worker:
                 cl = fitz.Rect(clip) * ~m
             pix = dl.get_pixmap(matrix=m, alpha=False, clip=cl)
             return ("img", rid, pix.width, pix.height, pix.x, pix.y, bytes(pix.samples))
+        if kind == "scan":
+            from PIL import Image
+            from ..core.scan import analyze
+            _, rid, sid, idx, angle, rect = msg
+            dl, page = self._page_dl(sid, idx, [], [])
+            # Показываем исходный фрагмент в ориентации на момент создания замены.
+            extra = (-angle - page.rotation) % 360
+            clip = fitz.Rect(rect) * page.rotation_matrix
+            m = self._matrix(page, extra, 1.)
+            box = clip * m
+            scale = min(12., 2000 / box.width, 240 / box.height)
+            pix = dl.get_pixmap(matrix=self._matrix(page, extra, scale), clip=clip, alpha=False)
+            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            return ("scan", rid, analyze(image), pix.tobytes("png"))
         if kind == "lines":
             _, rid, sid, idx = msg[:4]
             objs = msg[4] if len(msg) > 4 else None

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import threading
 import urllib.request
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog
+from PySide6.QtWidgets import QMessageBox, QProgressDialog
 
 from ..version import parse, version
 
@@ -36,26 +37,40 @@ def _asset_suffix() -> str:
     return "-windows-setup.exe" if sys.platform.startswith("win") else "-mac.dmg"
 
 
-def fetch_latest(timeout: float = 10.0) -> dict:
-    """Последний выпуск. Версию берём по переадресации страницы «latest» (у неё нет лимита
-    запросов, как у API GitHub), установщик — по постоянной ссылке latest/download."""
-    req = urllib.request.Request(PAGE, method="HEAD", headers={"User-Agent": "PDFMaster"})
-    with urllib.request.urlopen(req, timeout=timeout, context=_ctx()) as r:
-        final = r.geturl()                      # …/releases/tag/v1.2.0
-    tag = final.rstrip("/").rsplit("/", 1)[-1]
-    if "/tag/" not in final:
-        raise RuntimeError("выпусков пока нет")
+def _release_info(tag, notes=""):
+    if not isinstance(tag, str) or not re.fullmatch(r"v?\d+\.\d+\.\d+", tag):
+        raise ValueError("Не удалось определить номер выпуска.")
     name = "PDFMaster" + _asset_suffix()
-    notes = ""
-    try:  # описание выпуска — по возможности (у API есть лимит, без него обойдёмся)
-        api = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json",
-                                                   "User-Agent": "PDFMaster"})
-        with urllib.request.urlopen(api, timeout=timeout, context=_ctx()) as r:
-            notes = json.loads(r.read().decode("utf-8")).get("body", "") or ""
-    except Exception:
-        pass
-    return {"version": tag.lstrip("vV"), "notes": notes,
-            "url": f"https://github.com/{REPO}/releases/latest/download/{name}", "name": name, "size": 0}
+    return {"version": tag.lstrip("v"), "notes": notes or "",
+            "url": f"https://github.com/{REPO}/releases/download/{tag}/{name}", "name": name, "size": 0}
+
+
+def fetch_latest(timeout: float = 6.0) -> dict:
+    """Резервный путь через API и одна повторная попытка при временном сбое."""
+    ctx = _ctx()
+    for attempt in range(3):
+        try:
+            if attempt == 1:
+                req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json",
+                                                           "User-Agent": "PDFMaster"})
+                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                    data = json.loads(r.read())
+                if not isinstance(data, dict):
+                    raise ValueError("Нет данных о выпуске")
+                return _release_info(data.get("tag_name"), data.get("body"))
+            req = urllib.request.Request(PAGE, method="HEAD", headers={"User-Agent": "PDFMaster"})
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                final = r.geturl().rstrip("/")
+            if not final.startswith(f"https://github.com/{REPO}/releases/tag/"):
+                raise ValueError("Не удалось определить номер выпуска.")
+            info = _release_info(final.rsplit("/", 1)[-1])
+            if parse(info["version"]) > parse(version()):
+                info["notes"] = f"Описание выпуска на GitHub\n{final}"
+            return info
+        except (OSError, ValueError) as exc:
+            reason = getattr(exc, "reason", exc)
+            if attempt == 2 or isinstance(reason, ssl.SSLCertVerificationError):
+                raise
 
 
 def installed_mac_version():
@@ -85,7 +100,7 @@ class Updater:
         self.busy = True
         self.bridge = _Bridge()
         self.bridge.done.connect(self._checked)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.parent.statusBar().showMessage("Проверяю обновления PDFMaster…")
 
         def work():
             try:
@@ -97,11 +112,22 @@ class Updater:
 
     def _checked(self, info, err) -> None:
         self.busy = False
-        QApplication.restoreOverrideCursor()
+        self.parent.statusBar().clearMessage()
         cur = version()
         if err is not None:
-            QMessageBox.warning(self.parent, "Обновления",
-                                f"Не удалось связаться с GitHub. Проверьте интернет.\n\n{err}")
+            box = QMessageBox(self.parent)
+            box.setWindowTitle("Обновления")
+            box.setText("Не удалось проверить обновления")
+            reason = getattr(err, "reason", err)
+            hint = ("GitHub не ответил вовремя." if isinstance(reason, TimeoutError) else
+                    "Не удалось получить сведения о выпуске с GitHub.")
+            box.setInformativeText(f"{hint} Можно повторить проверку позже. Установлена версия {cur}.")
+            box.setDetailedText(str(err))
+            retry = box.addButton("Повторить", QMessageBox.AcceptRole)
+            box.addButton("Позже", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is retry:
+                self.check()
             return
         installed = installed_mac_version()
         if installed and parse(installed) > parse(cur) and parse(installed) >= parse(info["version"]):

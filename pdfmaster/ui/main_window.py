@@ -26,6 +26,7 @@ MODE_HINTS = {
                          "на пустом месте лист тянется «рукой».")),
     "edit": ("Правка текста", ("Наведите на строку и кликните — правка на месте. Enter или Esc — готово, ⌘Z — вернуть как было. "
                                "Длинный текст сам переносится по абзацу.")),
+    "scan": ("Правка скана", "Обведите слово или цифры. Нажмите на исправление, чтобы изменить его. Esc — выход."),
     "addtext": ("Новый текст", "Кликните в любое место листа и печатайте. Enter — новая строка, Esc — готово."),
     "erase": ("Стереть", "Обведите рамкой, что убрать: текст, картинки и линии внутри рамки удалятся."),
     "stamp": ("Подпись и печать", ("Выберите подпись справа и кликните на листе. Угол — размер, "
@@ -318,7 +319,7 @@ class MainWindow(QMainWindow):
         self.a_save = A("Сохранить", lambda: t() and t().save(), QKeySequence.Save, "save", "")
         self.a_save_as = A("Сохранить как…", lambda: t() and t().save_as(), QKeySequence("Shift+Ctrl+S"), "saveas",
                            "Сохранить в новый файл, исходный не меняется (⇧⌘S)")
-        self.a_save.setToolTip("Сохранить в этот же файл (⌘S)")
+        self.a_save.setToolTip("Сохранить документ (⌘S)")
         self.a_extract = A("Извлечь выбранные листы…", lambda: t() and t().extract(t().target_pids_any()), None,
                            "extract")
         self.a_split = A("Разделить документ…", lambda: t() and t().split_doc(), None, "split")
@@ -358,6 +359,8 @@ class MainWindow(QMainWindow):
                  "Выделить текст и скопировать (⌘C), двигать подписи, печати и надписи; "
                  "на пустом месте — тянуть лист «рукой»"),
                 ("edit", "Править текст", "edittext", "Ctrl+E", "Наведите на строку и кликните (⌘E)"),
+                ("scan", "Правка скана", "scan", "Ctrl+Shift+K",
+                 "Обведите слово или цифры на скане и введите замену (⇧⌘K)"),
                 ("addtext", "Добавить текст", "addtext", "Ctrl+T", "Кликните в любое место листа (⌘T)"),
                 ("erase", "Удалить область", "erase", "Ctrl+Shift+E", "Удалить содержимое выделенной области"),
                 ("stamp", "Подпись и печать", "stamp", "Ctrl+K", "Библиотека подписей и печатей (⌘K)"),
@@ -524,7 +527,7 @@ class MainWindow(QMainWindow):
         if w is not None:
             w.setToolButtonStyle(Qt.ToolButtonIconOnly)
         for a, short in ((self.a_open, "Открыть"), (self.a_save, "Сохранить"), (self.a_organize, "Листы"), (self.a_modes["edit"], "Править"),
-                         (self.a_modes["addtext"], "Текст"), (self.a_modes["erase"], "Стереть"),
+                         (self.a_modes["scan"], "Скан"), (self.a_modes["addtext"], "Текст"), (self.a_modes["erase"], "Стереть"),
                          (self.a_modes["stamp"], "Подпись"), (self.a_optimize, "Сжать PDF"),
                          (self.a_print, "Печать")):
             a.setIconText(short)
@@ -535,7 +538,7 @@ class MainWindow(QMainWindow):
         self._fit_toolbar()
 
     def _fit_toolbar(self) -> None:
-        layout = "small" if self.width() < 1120 else "compact" if self.width() < 1280 else "full"
+        layout = "small" if self.width() < 1185 else "compact" if self.width() < 1330 else "full"
         if layout == self._toolbar_layout:
             return
         self._toolbar_layout = layout
@@ -824,7 +827,7 @@ class MainWindow(QMainWindow):
         if a and not a.isChecked():
             a.setChecked(True)
         t = self.tab()
-        if t is not None and mode in ("stamp", "measure", "addtext", "edit") and not self.a_side.isChecked():
+        if t is not None and mode in ("stamp", "measure", "addtext", "edit", "scan") and not self.a_side.isChecked():
             self.a_side.trigger()
         if t is not None and t.mode != mode:
             t.set_mode(mode)
@@ -877,6 +880,8 @@ class MainWindow(QMainWindow):
         for a in (self.a_zoom_in, self.a_zoom_out, self.a_zoom_100, self.a_fit_w, self.a_fit_p, self.a_goto):
             a.setEnabled(viewing)
         self.zoom_lbl.setEnabled(viewing)
+        self.a_save.setToolTip("Сохранить исправленный скан в копию (⌘S)" if has and t._needs_scan_copy()
+                               else "Сохранить документ (⌘S)")
         if hasattr(self, "page_nav"):
             self.page_nav.setVisible(viewing)
         editing = has and t.view.editing is not None

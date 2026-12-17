@@ -114,8 +114,15 @@ def main(argv: list[str] | None = None) -> int:
                 if features.check("jpg_2000"):
                     Image.new("RGB", (64, 64), "white").save(encoded, "JPEG2000", irreversible=True,
                                                            quality_mode="rates", quality_layers=[85], mct=1)
+                from PIL import ImageDraw, ImageFont
+                from .core import fonts, scan
+                sample = Image.new("RGB", (240, 150), "white")
+                face = ImageFont.truetype(fonts.family_file("serif"), 70)
+                ImageDraw.Draw(sample).text((25, 30), "12345", font=face, fill="black")
+                ocr = scan.recognize(sample) == "12345"
+                ready = ready and ocr
                 with open(shot + ".txt", "w") as f:
-                    f.write(f"ready={ready} tabs={win.tabs.count()} pages={len(t.model.pages) if t else 0} jpeg2000={encoded.tell() > 0}\n")
+                    f.write(f"ready={ready} tabs={win.tabs.count()} pages={len(t.model.pages) if t else 0} jpeg2000={encoded.tell() > 0} ocr={ocr}\n")
                 app.quit()
                 return
             check.n += 1

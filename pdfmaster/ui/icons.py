@@ -54,6 +54,14 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
         path = QPainterPath(P(6, 3)); path.lineTo(6, 19); path.lineTo(10, 15); path.lineTo(13, 21); path.lineTo(15, 20)
         path.lineTo(12, 14); path.lineTo(18, 14); path.closeSubpath()
         p.drawPath(path)
+    elif name == "scan":
+        for x, u in ((3, 1), (21, -1)):
+            for y, v in ((4, 1), (20, -1)):
+                p.drawLine(P(x, y), P(x + u * 4, y))
+                p.drawLine(P(x, y), P(x, y + v * 4))
+        p.drawLine(P(8, 8), P(16, 8))
+        p.drawLine(P(12, 8), P(12, 16))
+        p.drawLine(P(10, 16), P(14, 16))
     elif name == "edittext":
         p.drawLine(P(4, 5), P(14, 5)); p.drawLine(P(9, 5), P(9, 18))
         p.drawLine(P(17, 8), P(17, 20)); p.drawLine(P(15, 8), P(19, 8)); p.drawLine(P(15, 20), P(19, 20))

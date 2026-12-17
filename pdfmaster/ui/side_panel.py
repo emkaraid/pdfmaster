@@ -441,12 +441,32 @@ class PagesPanel(QWidget):
                             "несколько. Файлы из Finder можно бросить прямо в колонку миниатюр."))
         lay.addSpacing(14)
         lay.addWidget(_title("Документ"))
+        btn("scan", "scan", "Правка скана", "Заменить слово или цифры на изображении (⇧⌘K)")
         btn("print", "print", "Печать…", "Распечатать документ со всеми правками, подписями и печатями (⌘P)")
         btn("optimize", "optimize", "Сжать PDF…", "Подобрать сжатие и сохранить копию")
         lay.addStretch(1)
 
     def set_info(self, n_sel: int, cur: int, total: int) -> None:
         self.info.setText(f"Выбрано листов: {n_sel}" if n_sel else f"Текущий лист: {cur + 1} из {total}")
+
+
+class ScanPanel(QWidget):
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(14)
+        lay.addWidget(_title("Правка скана"))
+        for title, hint in (
+                ("1. Обведите слово или цифры", "Выделите одну строку с небольшим отступом. Не захватывайте линии таблицы и соседние буквы."),
+                ("2. Проверьте текст", "Исправьте распознанные символы или введите текст вручную. Сравните с образцом и нажмите «Применить»."),
+                ("3. Сохраните копию", "Нажмите ⌘S и выберите имя для нового PDF. Исходный документ сохранится.")):
+            title_label = QLabel(title)
+            title_label.setWordWrap(True)
+            lay.addWidget(title_label)
+            lay.addWidget(_hint(hint))
+        lay.addWidget(_hint("Для повторной правки нажмите на замену. ⌘Z отменяет последнее действие. Esc завершает работу со сканом."))
+        lay.addStretch(1)
 
 
 class EraseProps(QWidget):
@@ -495,10 +515,11 @@ class SidePanel(QScrollArea):
         self.text = TextProps()
         self.stamps = StampPanel()
         self.pages = PagesPanel()
+        self.scan = ScanPanel()
         self.erase = EraseProps()
         from .measure_tool import MeasurePanel
         self.measure = MeasurePanel()
-        for w in (self.pages, self.text, self.stamps, self.erase, self.measure):
+        for w in (self.pages, self.text, self.stamps, self.scan, self.erase, self.measure):
             self.stack.addWidget(w)
         lay.addWidget(self.stack)
         lay.addStretch(0)
@@ -512,4 +533,4 @@ class SidePanel(QScrollArea):
 
     def show_page(self, name: str) -> None:
         self.stack.setCurrentWidget({"text": self.text, "stamps": self.stamps, "pages": self.pages,
-                                     "erase": self.erase, "measure": self.measure}[name])
+                                     "scan": self.scan, "erase": self.erase, "measure": self.measure}[name])

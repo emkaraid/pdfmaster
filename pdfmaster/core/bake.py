@@ -8,6 +8,7 @@
   edit   — правка строки/абзаца: {'t':'edit','lines':[line...],'text', 'style'|None, 'para':bool}
   text   — новый текст: {'t':'text','x','y','angle','text','family','bold','italic','size','color'}
   image  — картинка: {'t':'image','asset','cx','cy','w','h','angle'}
+  scan   — замена содержимого прямоугольника на скане с распознанным текстом
   erase  — удалить содержимое области: {'t':'erase','rect':[x0,y0,x1,y1],'white':bool}
 
 Весь новый текст пишется напрямую в поток содержимого листа операторами
@@ -796,11 +797,11 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
         plans[id(o)] = runs
 
     # 2. Удаление областей (графика, картинки, текст)
-    erase = [o for o in objs if o.get("t") == "erase"]
+    erase = [o for o in objs if o.get("t") in ("erase", "scan")]
     if erase:
         for o in erase:
-            page.add_redact_annot(fitz.Rect(o["rect"]), fill=(1, 1, 1) if o.get("white", True) else False,
-                                  cross_out=False)
+            fill = hex_to_rgb(o.get("background", "#ffffff")) if o.get("white", True) else False
+            page.add_redact_annot(fitz.Rect(o["rect"]), fill=fill, cross_out=False)
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS,
                               graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                               text=fitz.PDF_REDACT_TEXT_REMOVE)
@@ -826,6 +827,9 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
             runs, _, _ = text_obj_layout(o)
             for run in runs:
                 w.write(run)
+        elif t == "scan":
+            from .scan import layout
+            w.write(layout(o))
         elif t == "measure":
             _bake_measure(page, o, w)
         elif t == "image":

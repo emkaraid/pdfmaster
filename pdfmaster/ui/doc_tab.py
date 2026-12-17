@@ -218,7 +218,7 @@ class DocTab(QWidget):
         self.thumbs.set_current(0)
         self.organizer.rebuild()
         self.update_props()
-        QTimer.singleShot(0, lambda: self.view.set_fit("width"))
+        QTimer.singleShot(0, self, lambda: self.view.set_fit("width"))
 
     def schedule_para_hint(self) -> None:
         if not hasattr(self, "_para_timer"):
@@ -350,7 +350,7 @@ class DocTab(QWidget):
         ref = self.model.page_ref(pid)
         if ref is None:
             return None
-        objs = [o for o in self.model.page_objs(pid) if o.get("t") in ("edit", "text", "erase")]
+        objs = [o for o in self.model.page_objs(pid) if o.get("t") in ("edit", "text", "erase", "scan")]
         if not objs:
             lc = self.lines_cached(pid)
             if lc is None:
@@ -483,7 +483,9 @@ class DocTab(QWidget):
             sp.erase.show_obj(o)
             sp.show_page("erase")
             return
-        if self.mode == "measure":
+        if self.mode == "scan":
+            sp.show_page("scan")
+        elif self.mode == "measure":
             sp.show_page("measure")
         elif self.mode == "stamp":
             sp.stamps.show_obj(None)
@@ -499,6 +501,24 @@ class DocTab(QWidget):
         else:
             sp.pages.set_info(len(self.thumbs.selected_pids()), self.view.current_page(), len(self.model.pages))
             sp.show_page("pages")
+
+    def scan_dialog(self, page, rect, existing=None):
+        from .scan_dialog import ScanDialog
+        dlg = ScanDialog(self, page, rect, existing)
+        result = dlg.exec()
+        dlg.deleteLater()
+        if not result:
+            return
+        if result == 2 and existing:
+            self.model.remove_obj(existing["id"])
+        elif existing:
+            existing.update(dlg.obj)
+            self.model.commit()
+        else:
+            self.model.add_obj(page.pid, dlg.obj)
+        self.after_change(pages=[page.pid])
+        self.view.setFocus()
+        self.toast("Исходный фрагмент восстановлен" if result == 2 else "Скан исправлен. Отменить — ⌘Z")
 
     def _text_style_changed(self, ch: dict) -> None:
         if self.view.editing is not None:
@@ -653,6 +673,8 @@ class DocTab(QWidget):
         elif act == "print":
             from .printing import print_document
             print_document(self)
+        elif act == "scan":
+            self.ctx.request_mode("scan")
         elif act == "optimize":
             self.optimize_dialog()
 
@@ -921,12 +943,24 @@ class DocTab(QWidget):
     def save(self, done_cb=None) -> None:
         if self.view.editing is not None:
             self.view.finish_edit(True)
-        if not self.model.path:
+        if not self.model.path or self._needs_scan_copy():
             self.save_as(done_cb)
             return
         if not self._confirm_restrictions():
             return
         self._save_to(self.model.path, done_cb=done_cb)
+
+    def _has_scan_changes(self):
+        return any(o["t"] == "scan" and self.model.page_ref(pid) is not None
+                   for pid, items in self.model.objs.items() for o in items)
+
+    def _needs_scan_copy(self):
+        if not self._has_scan_changes():
+            return False
+        src = self.model.main_source.path
+        path = self.model.path
+        return bool(src and path and (src == path or
+                    (os.path.exists(path) and os.path.exists(src) and os.path.samefile(src, path))))
 
     def save_as(self, done_cb=None) -> None:
         if self.view.editing is not None:
@@ -934,6 +968,8 @@ class DocTab(QWidget):
         if not self._confirm_restrictions():
             return
         start = self.model.path or os.path.join(self.ctx.last_dir(), self.model.name)
+        if self._needs_scan_copy():
+            start = os.path.splitext(start)[0] + " — исправлено.pdf"
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить как", start, PDF_FILTER)
         if not path:
             return
@@ -945,6 +981,7 @@ class DocTab(QWidget):
             if ok:
                 self.model.path = path
                 self.model.name = os.path.basename(path)
+                self.ctx.add_recent(path)
                 self.titleChanged.emit()
             if done_cb:
                 done_cb(ok)
@@ -959,6 +996,13 @@ class DocTab(QWidget):
         if extra:
             opts.update(extra)
             opts["compress"] = "none"
+        if self._has_scan_changes():
+            if os.path.exists(path) and any(src.path and os.path.exists(src.path) and os.path.samefile(path, src.path)
+                                            for src in self.model.sources.values()):
+                QMessageBox.warning(self, "Правка скана", "Выберите другое имя для копии. Оригинал останется без изменений.")
+                if done_cb:
+                    done_cb(False)
+                return
         if page_ids is not None or opts.get("optimize"):
             opts["pristine"] = False
             if os.path.exists(path) and self.model.path and os.path.exists(self.model.path):
