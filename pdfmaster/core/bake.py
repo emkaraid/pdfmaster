@@ -801,6 +801,8 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
     if erase:
         for o in erase:
             fill = hex_to_rgb(o.get("background", "#ffffff")) if o.get("white", True) else False
+            if o["t"] == "scan":
+                fill = False
             page.add_redact_annot(fitz.Rect(o["rect"]), fill=fill, cross_out=False)
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS,
                               graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
@@ -828,7 +830,8 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
             for run in runs:
                 w.write(run)
         elif t == "scan":
-            from .scan import layout
+            from .scan import background, layout
+            background(page, o)
             w.write(layout(o))
         elif t == "measure":
             _bake_measure(page, o, w)

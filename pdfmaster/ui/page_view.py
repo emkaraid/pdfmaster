@@ -1512,6 +1512,8 @@ class PageView(QGraphicsView):
             self._place_editor(sess)
 
     def _editor_changed(self, sess: EditSession) -> None:
+        if hasattr(self.tab, "draft"):
+            self.tab.draft.typing()
         if sess.kind == "para":
             self.tab.schedule_para_hint()
         if sess.kind == "text" and sess.editor is not None:

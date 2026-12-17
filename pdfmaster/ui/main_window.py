@@ -312,6 +312,9 @@ class MainWindow(QMainWindow):
     def _build_actions(self) -> None:
         A = self._act
         t = self.tab
+        self.sheet_actions = [A(label, lambda _=False, k=key: t() and t()._page_action(k))
+                              for key, label in [("ocr", "Распознать текст…"), ("deskew", "Выровнять сканы…"),
+                                                 ("compare", "Сравнить PDF…")]]
         self.a_open = A("Открыть…", self.open_dialog, QKeySequence.Open, "open", "Открыть PDF (⌘O)")
         self.a_merge = A("Объединить файлы…", self.merge_dialog, None, "merge",
                          "Собрать несколько PDF и картинок в один документ")
@@ -404,6 +407,8 @@ class MainWindow(QMainWindow):
         self.recent_menu = f.addMenu("Открыть недавние")
         self.recent_menu.aboutToShow.connect(self._fill_recent)
         f.addAction(self.a_merge)
+        from .recovery import recover
+        f.addAction(self._act("Восстановить черновики…", lambda: recover(self, manual=True)))
         f.addSeparator()
         f.addAction(self.a_close)
         f.addAction(self.a_save)
@@ -439,6 +444,8 @@ class MainWindow(QMainWindow):
         tm = mb.addMenu("Инструменты")
         for a in self.a_modes.values():
             tm.addAction(a)
+        tm.addSeparator()
+        tm.addActions(self.sheet_actions)
         pm = mb.addMenu("Листы")
         pm.addAction(self.a_organize)
         pm.addSeparator()
@@ -625,7 +632,9 @@ class MainWindow(QMainWindow):
         return [self.tabs.widget(i) for i in range(self.tabs.count())]
 
     def add_tab(self, model: DocModel) -> DocTab:
+        from .recovery import Draft
         t = DocTab(self.ctx, model)
+        t.draft = Draft(t)
         t.titleChanged.connect(lambda t=t: self._update_tab_title(t))
         t.stateChanged.connect(self._update_actions)
         t.toastRequested.connect(self.toast.show_msg)
@@ -696,6 +705,7 @@ class MainWindow(QMainWindow):
 
     def _drop_tab(self, i: int) -> None:
         t = self.tabs.widget(i)
+        t.draft.clear()
         self.tabs.removeTab(i)
         shared = {aid for tab in self.tabs_list() for aid in tab.model.assets}
         self.ctx.service.release(t.model.sources, t.model.assets.keys() - shared)
@@ -873,7 +883,7 @@ class MainWindow(QMainWindow):
         for a in (self.a_print, self.a_save, self.a_save_as, self.a_close, self.a_copy, self.a_selall, self.a_optimize, self.a_extract, self.a_split, self.a_find,
                   self.a_find_next, self.a_find_prev, self.a_zoom_in, self.a_zoom_out, self.a_zoom_100, self.a_fit_w,
                   self.a_fit_p, self.a_goto, self.a_rot, self.a_rotl, self.a_blank, self.a_insert, self.a_delpages,
-                  self.a_delete, self.a_organize, *self.a_modes.values()):
+                  self.a_delete, self.a_organize, *self.sheet_actions, *self.a_modes.values()):
             a.setEnabled(has)
         self.a_selall.setText("Выделить все листы" if has and t.organizer_shown() else "Выделить весь текст листа")
         viewing = has and not t.organizer_shown()
@@ -1008,6 +1018,8 @@ class MainWindow(QMainWindow):
             if not t.can_close():
                 e.ignore()
                 return
+        for tab in self.tabs_list():
+            tab.draft.clear()
         self.ctx.settings.setValue("geometry", self.saveGeometry())
         if sys.platform == "darwin" and not self.quitting:
             # как принято на Mac: окно закрывается вместе с документами, программа остаётся в Dock

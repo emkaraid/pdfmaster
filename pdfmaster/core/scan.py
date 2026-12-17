@@ -55,7 +55,11 @@ def analyze(image: Image.Image) -> dict:
         text = recognize(image) if len(xs) else ""
     except Exception:
         text = ""  # Можно ввести замену вручную даже без работающего OCR.
-    return {"ink": ink, "paper": "#%02x%02x%02x" % tuple(map(int, paper_rgb)), "recognized": text}
+    try:
+        style = suggest_style(image, text)
+    except (ValueError, OSError):
+        style = {}
+    return {"ink": ink, "style": style, "tones": paper_tones(rgb, dark), "paper": "#%02x%02x%02x" % tuple(map(int, paper_rgb)), "recognized": text}
 
 
 @lru_cache(maxsize=12)
@@ -86,7 +90,10 @@ def layout(obj):
     x = left * w if obj.get("align") != "center" else (w - width) / 2
     x = max(0, min(w - width, x))
     y = max(0, min(h - st.size * height, (top + bottom) * h / 2 - st.size * height / 2))
-    origin = fitz.Point(box.x0 + x, box.y0 + y + st.size * asc) * ~m
+    base = y + st.size * asc
+    if "baseline" in obj:
+        base = max(st.size*asc, min(h - st.size*desc, (top + (bottom-top)*obj["baseline"])*h))
+    origin = fitz.Point(box.x0 + x, box.y0 + base) * ~m
     a = math.radians(obj["angle"])
     advance = 0.
     glyphs = []
@@ -99,13 +106,81 @@ def layout(obj):
 def preview(obj, width=940, height=180):
     """Для предпросмотра используется тот же PDF-рендеринг, что и при записи."""
     from .bake import BakeContext, Writer
-    from .textlines import hex_to_rgb
     r = fitz.Rect(obj["rect"]) * fitz.Matrix(1, 1).prerotate(-obj["angle"])
     with fitz.open() as doc:
         page = doc.new_page(width=r.width, height=r.height)
-        page.draw_rect(page.rect, fill=hex_to_rgb(obj["background"]), color=None)
+        background(page, dict(obj, rect=list(page.rect), angle=0))
         if obj["text"]:
             run = layout(dict(obj, rect=list(page.rect), angle=0))
             Writer(page, BakeContext()).write(run)
         zoom = min(width / r.width, height / r.height)
         return page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False).tobytes("png")
+
+
+def suggest_style(image, text):
+    """Сравниваем начертание распознанной строки с доступными гарнитурами."""
+    from PIL import ImageDraw
+    if not text or len(text) > 80:
+        return {}
+    img = ImageOps.autocontrast(image.convert("L"), cutoff=1)
+    roi = ImageOps.invert(img).point(lambda n: 255 if n > 125 else 0).getbbox()
+    if not roi:
+        return {}
+    img = img.crop(roi)
+    w, h = img.size
+    if h < 6:
+        return {}
+    sample = np.asarray(img.resize((256, 52)), dtype=float)/255.
+    scores = []
+    for family in ("serif", "sans", "ptserif", "ptsans"):
+        for bold in (False, True):
+            path = fonts.family_file(family, bold)
+            face = ImageFont.truetype(path, 84, layout_engine=ImageFont.Layout.BASIC)
+            x, y, right, bottom = face.getbbox(text, anchor="ls")
+            if right <= x or bottom <= y:
+                continue
+            test = Image.new("L", (right-x, bottom-y), "white")
+            ImageDraw.Draw(test).text((-x, -y), text, font=face, anchor="ls", fill=0)
+            bounds = ImageOps.invert(test).getbbox()
+            if not bounds:
+                continue
+            test = test.crop(bounds)
+            ratio = test.width * h / (test.height * w)
+            values = np.asarray(test.resize((256, 52)), dtype=float)/255.
+            score = (np.mean(np.abs(sample-values)) + .35*abs(math.log(ratio)) +
+                     .55*abs(np.mean(sample)-np.mean(values)))
+            scores.append((score, family, bold, -y/(bottom-y)))
+    if not scores:
+        return {}
+    _, family, bold, baseline = min(scores)
+    return dict(family=family, bold=bold, baseline=baseline)
+
+
+def paper_tones(rgb, dark):
+    # Локальная яркость в девяти участках учитывает неравномерный свет на фото.
+    h, w = dark.shape
+    result = []
+    fallback = np.median(rgb[~dark], axis=0)
+    for j in range(3):
+        for i in range(3):
+            idx = np.s_[j*h//3:(j+1)*h//3, i*w//3:(i+1)*w//3]
+            pixels = rgb[idx][~dark[idx]]
+            tone = np.percentile(pixels, 62, axis=0) if len(pixels) else fallback
+            result.extend(map(int, tone))
+    return result
+
+
+def background(page, obj):
+    """Одинаковая заливка в окне проверки и при записи в PDF."""
+    from .textlines import hex_to_rgb
+    rect = fitz.Rect(obj["rect"])
+    tones = obj.get("tones")
+    if not tones or obj.get("plain"):
+        page.draw_rect(rect, color=None, fill=hex_to_rgb(obj["background"]))
+        return
+    from io import BytesIO
+    tile = Image.frombytes("RGB", (3, 3), bytes(tones)).resize((96, 48), Image.Resampling.BILINEAR)
+    tile = tile.rotate(-obj["angle"], expand=True)
+    buf = BytesIO()
+    tile.save(buf, "PNG")
+    page.insert_image(rect, stream=buf.getvalue(), keep_proportion=False)

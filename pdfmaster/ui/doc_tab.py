@@ -675,6 +675,12 @@ class DocTab(QWidget):
             print_document(self)
         elif act == "scan":
             self.ctx.request_mode("scan")
+        elif act == "compare":
+            from .compare_dialog import compare_dialog
+            compare_dialog(self)
+        elif act in ("ocr", "deskew"):
+            from .sheet_tools import process_dialog
+            process_dialog(self, act)
         elif act == "optimize":
             self.optimize_dialog()
 
@@ -996,14 +1002,14 @@ class DocTab(QWidget):
         if extra:
             opts.update(extra)
             opts["compress"] = "none"
-        if self._has_scan_changes():
+        if self._has_scan_changes() or opts.get("sheets") or opts.get("optimize"):
             if os.path.exists(path) and any(src.path and os.path.exists(src.path) and os.path.samefile(path, src.path)
                                             for src in self.model.sources.values()):
-                QMessageBox.warning(self, "Правка скана", "Выберите другое имя для копии. Оригинал останется без изменений.")
+                QMessageBox.warning(self, "Сохранение копии", "Выберите другое имя для копии. Оригинал останется без изменений.")
                 if done_cb:
                     done_cb(False)
                 return
-        if page_ids is not None or opts.get("optimize"):
+        if page_ids is not None or opts.get("optimize") or opts.get("sheets"):
             opts["pristine"] = False
             if os.path.exists(path) and self.model.path and os.path.exists(self.model.path):
                 if os.path.samefile(path, self.model.path):
@@ -1012,8 +1018,10 @@ class DocTab(QWidget):
                         done_cb(False)
                     return
         self._saving = True
-        scans = opts.get("optimize", {}).get("phone_scans")
+        scans = opts.get("optimize", {}).get("phone_scans") or opts.get("optimize", {}).get("target")
         progress = "Сжимаю сканы в JPEG 2000…" if scans else "Сохраняю…"
+        if opts.get("sheets"):
+            progress = "Обрабатываю сканы…"
         prog = QProgressDialog(progress, None, 0, 0, self)
         prog.setWindowTitle("Сохранение")
         prog.setWindowModality(Qt.WindowModal)
@@ -1024,7 +1032,8 @@ class DocTab(QWidget):
         prog.setValue(0)
         def show_progress(pos, total):
             prog.setRange(0, total)
-            prog.setLabelText(f"Сжимаю скан {pos} из {total}…")
+            action = "Обрабатываю лист" if opts.get("sheets") else "Сжимаю изображение"
+            prog.setLabelText(f"{action} {pos} из {total}…")
             prog.setValue(pos - 1)
 
         state = self.model.job_state()
@@ -1035,7 +1044,7 @@ class DocTab(QWidget):
             self._saving = False
             prog.close()
             prog.deleteLater()
-            if page_ids is None and not opts.get("optimize"):
+            if page_ids is None and not opts.get("optimize") and not opts.get("sheets"):
                 self.model.mark_saved(saved_snapshot)
             info = res[2]
             if not quiet:

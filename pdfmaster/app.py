@@ -87,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     QTimer.singleShot(0, lambda: win.open_paths(files + app.pending) if files or app.pending else None)
     app.aboutToQuit.connect(ctx.service.shutdown)
     script = os.environ.get("PDFM_SELFTEST_SCRIPT")
+    if not script and not os.environ.get("PDFM_SELFTEST_SHOT"):
+        from .ui.recovery import recover
+        QTimer.singleShot(300, win, lambda: recover(win))
     if script:  # прогон сценария внутри собранного приложения (проверка сборки)
         def run_script():
             g = {"app": app, "win": win, "ctx": ctx, "__name__": "__selftest__", "__file__": script}

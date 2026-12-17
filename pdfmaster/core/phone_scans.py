@@ -64,10 +64,15 @@ def compress_scans(doc: fitz.Document, progress=None) -> int:
             doc.xref_set_key(xref, "Height", str(image.height))
             changed += 1
 
+    if changed:
+        ensure_version(doc)
+    return changed
+
+
+def ensure_version(doc):
     # JPXDecode появился в PDF 1.5. Версия в каталоге имеет приоритет над заголовком.
-    if changed and doc.metadata["format"] < "PDF 1.5":
+    if doc.metadata["format"] < "PDF 1.5":
         catalog = doc.pdf_catalog()
         version = doc.xref_get_key(catalog, "Version")[1]
         if version == "null" or version < "/1.5":
             doc.xref_set_key(catalog, "Version", "/1.5")
-    return changed

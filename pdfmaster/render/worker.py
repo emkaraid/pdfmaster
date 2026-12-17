@@ -150,11 +150,23 @@ class Worker:
                     _, page = self._page_dl(sid, idx, objs, [o["id"] for o in objs if o.get("t") == "image"])
                 else:
                     page = self.sources[sid].doc[idx]
-                quads = page.search_for(query, quads=True)
+                from ..core.sheets import search
+                quads = search(page, query)
                 if quads:
                     res.append((pid, [[[q.ul.x, q.ul.y], [q.ur.x, q.ur.y], [q.lr.x, q.lr.y], [q.ll.x, q.ll.y]]
                                       for q in quads]))
             return ("search", rid, res)
+        if kind in ("pair", "summary"):
+            from ..core import compare
+            _, rid, state, other, index, highlight, opts = msg
+            with saver.build_document(self.sources, state, self.assets) as doc:
+                if kind == "summary":
+                    data = compare.summarize(doc, self.sources[other].doc, progress)
+                elif other:
+                    data = compare.pair(doc, self.sources[other].doc, index, highlight)
+                else:
+                    data = compare.preview(doc, index, opts)
+                return (kind, rid, data)
         if kind == "save":
             _, rid, state, path, options, page_ids = msg
             info = saver.save(self.sources, state, self.assets, path, options, page_ids=page_ids, progress=progress)

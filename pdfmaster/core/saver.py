@@ -140,7 +140,7 @@ def save(sources: dict, state: dict, assets: dict, path: str, options: dict | No
     pristine = options.get("pristine") and page_ids is None
     comp = COMPRESS.get(options.get("compress") or "none")
     opt = options.get("optimize")
-    if pristine and not comp and not opt and not main.restricted:
+    if pristine and not comp and not opt and not options.get("sheets") and not main.restricted:
         # ничего не менялось — пишем исходные байты как есть
         def copy_original(tmp):
             with open(tmp, "wb") as file:
@@ -161,6 +161,9 @@ def save(sources: dict, state: dict, assets: dict, path: str, options: dict | No
                 pass
         kw = save_options(main, options)
         details = {}
+        if options.get("sheets"):
+            from .sheets import process
+            details["sheets"] = process(doc, options["sheets"], progress)
         if opt:
             from . import optimize
             details = optimize.apply(doc, opt, progress)

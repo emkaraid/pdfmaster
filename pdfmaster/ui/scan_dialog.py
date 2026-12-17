@@ -43,8 +43,10 @@ class ScanDialog(QDialog):
         layout.addWidget(self.edit)
         row = QHBoxLayout()
         self.family = QComboBox()
-        self.family.addItem("С засечками", "serif")
-        self.family.addItem("Без засечек", "sans")
+        self.family.addItem("Times New Roman", "serif")
+        self.family.addItem("Arial", "sans")
+        self.family.addItem("PT Serif", "ptserif")
+        self.family.addItem("PT Sans", "ptsans")
         self.family.setCurrentIndex(self.family.findData(self.obj.get("family", "serif")))
         self.family.setAccessibleName("Шрифт")
         self.bold = QCheckBox("Жирный")
@@ -100,6 +102,8 @@ class ScanDialog(QDialog):
         self.percent.valueChanged.connect(self._schedule)
         for option in (self.bold, self.white, self.center):
             option.toggled.connect(self._schedule)
+        self.family.setEnabled(False)
+        self.bold.setEnabled(False)
         self.edit.setFocus()
         self.edit.selectAll()
         key = ("scan", id(self))
@@ -121,6 +125,15 @@ class ScanDialog(QDialog):
         self.info = res[2]
         self._show(self.original, res[3])
         self.recognized = self.info["recognized"]
+        if not self.existing:
+            style = self.info.get("style", {})
+            if style:
+                self.family.setCurrentIndex(self.family.findData(style["family"]))
+                self.bold.setChecked(style["bold"])
+                self.obj["baseline"] = style["baseline"]
+        self.obj["tones"] = self.info.get("tones")
+        self.family.setEnabled(True)
+        self.bold.setEnabled(True)
         if self.recognized and not self.existing and not self.edit.isModified():
             self.edit.setText(self.recognized)
             self.edit.selectAll()

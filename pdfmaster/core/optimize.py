@@ -77,6 +77,9 @@ def space_audit(doc: fitz.Document, file_size: int | None = None) -> dict:
 def apply(doc: fitz.Document, opts: dict, progress=None) -> dict:
     """Применяет оптимизацию к открытому документу (до сохранения)."""
     o = {**DEFAULT, **(opts or {})}
+    if o.get("target"):
+        from .target import compress
+        return compress(doc, o["target"], progress)
     if o.get("phone_scans"):
         return {"scans": phone_scans.compress_scans(doc, progress)}
     if o.get("flatten"):
@@ -119,7 +122,7 @@ def apply(doc: fitz.Document, opts: dict, progress=None) -> dict:
 
 def save_kwargs(opts: dict) -> dict:
     o = {**DEFAULT, **(opts or {})}
-    if o.get("phone_scans"):
+    if o.get("phone_scans") or o.get("target"):
         return dict(garbage=3, deflate=True)
     kw = dict(garbage=4 if o.get("clean") else 3, deflate=True, deflate_images=True, deflate_fonts=True,
               use_objstms=1 if o.get("clean") else 0)

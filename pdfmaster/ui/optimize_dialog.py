@@ -9,9 +9,9 @@ from ..core import optimize as O
 
 
 def fmt_size(n: int) -> str:
-    if n >= 1024 * 1024:
-        return f"{n / 1024 / 1024:.1f} МБ".replace(".", ",")
-    return f"{max(1, round(n / 1024))} КБ"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f} МБ".replace(".", ",")
+    return f"{max(1, round(n / 1000))} КБ"
 
 
 class OptimizeDialog(QDialog):
@@ -48,12 +48,20 @@ class OptimizeDialog(QDialog):
         self.preset = QComboBox()
         label.setBuddy(self.preset)
         self.preset.addItem(O.phone_scans.LABEL, "phone_scans")
+        self.preset.addItem("До заданного размера", "target")
         for k, v in O.PRESETS.items():
             self.preset.addItem(v["label"], k)
         self.preset.addItem("Свои настройки", "custom")
         self.preset.setCurrentIndex(self.preset.findData("standard"))
         row.addWidget(self.preset, 1)
         panel.addLayout(row)
+        self.limit = QSpinBox()
+        self.limit.setAccessibleName("Максимальный размер файла в мегабайтах")
+        self.limit.setRange(1, 5000)
+        self.limit.setPrefix("До ")
+        self.limit.setSuffix(" МБ")
+        self.limit.setValue(10)
+        panel.addWidget(self.limit)
         self.description = QLabel()
         self.description.setWordWrap(True)
         panel.addWidget(self.description)
@@ -61,7 +69,15 @@ class OptimizeDialog(QDialog):
         self.more = QPushButton("Дополнительные настройки")
         self.more.setAutoDefault(False)
         self.more.setCheckable(True)
-        right.addWidget(self.more, 0, Qt.AlignLeft)
+        tools = QHBoxLayout()
+        self.preview_button = QPushButton("Сравнить до и после…")
+        self.preview_button.setAutoDefault(False)
+        self.preview_button.clicked.connect(self.preview)
+        self.preview_button.setEnabled(False)
+        tools.addWidget(self.preview_button)
+        tools.addWidget(self.more)
+        tools.addStretch()
+        right.addLayout(tools)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
@@ -178,6 +194,12 @@ class OptimizeDialog(QDialog):
         self.scan_count = None
         self._detect()
 
+    def preview(self):
+        from .compare_dialog import PairDialog
+        dlg = PairDialog(self, self.tab, options=self.options())
+        dlg.exec()
+        dlg.deleteLater()
+
     def _details(self, on):
         self.scroll.setVisible(on)
         self.more.setText("Скрыть настройки" if on else "Дополнительные настройки")
@@ -218,11 +240,13 @@ class OptimizeDialog(QDialog):
             hint = "Крупных сканов для сжатия нет. Рекомендуем «Стандарт»."
         self.recommendation.setText(hint)
         self.save_button.setEnabled(True)
+        self.preview_button.setEnabled(True)
 
     def _selected(self, *_):
         self._manual = True
         self.save_button.setEnabled(True)
         self._apply_preset()
+        self.preview_button.setEnabled(True)
 
     def _qtext(self, q: int) -> str:
         name = "максимальное" if q >= 92 else "высокое" if q >= 80 else "среднее" if q >= 60 else "низкое"
@@ -231,17 +255,19 @@ class OptimizeDialog(QDialog):
     def _apply_preset(self) -> None:
         k = self.preset.currentData()
         self.description.setText({
+            "target": "Укажите лимит для отправки. Сожмём крупные изображения. Если этого недостаточно, покажем фактический размер копии.",
             "phone_scans": "Сжимает фотографии на весь лист, даже если указано 72 dpi. Цвет и текстовый слой сохранятся. Проверьте мелкие детали в копии.",
             "standard": "Для документов с текстом и иллюстрациями. Скан с низким разрешением может остаться почти того же размера.",
             "print": "Для печати и чертежей. Сохраняет больше деталей, но уменьшает размер файла слабее.",
             "screen": "Для просмотра на экране. Мелкий текст на картинках может потерять чёткость.",
             "custom": "Вы задаёте качество изображений и выбираете, какие данные удалить из копии.",
         }[k])
-        self.more.setVisible(k != "phone_scans")
+        self.limit.setVisible(k == "target")
+        self.more.setVisible(k not in ("phone_scans", "target"))
         if not self.more.isChecked():
             self.layout().activate()
             self.resize(self.width(), 305 if k == "phone_scans" else 340)
-        if k == "phone_scans":
+        if k in ("phone_scans", "target"):
             self.more.setChecked(False)
             return
         if k == "custom":
@@ -288,6 +314,8 @@ class OptimizeDialog(QDialog):
                                 errback=lambda msg: self.total.setText("Не удалось посчитать"))
 
     def options(self) -> dict:
+        if self.preset.currentData() == "target":
+            return {"target": self.limit.value() * 1_000_000}
         if self.preset.currentData() == "phone_scans":
             return {"phone_scans": True}
         return {
@@ -333,7 +361,12 @@ def show_result(parent, path, before, info, suggest_scans):
     name.setText(name.fontMetrics().elidedText(os.path.basename(path), Qt.ElideMiddle, 390))
     name.setToolTip(path)
     layout.addWidget(name)
-    if info.get("scans"):
+    if info.get("target"):
+        cap = info["target"] // 1_000_000
+        note = (f"Размер в пределах {cap} МБ." if after <= info["target"] else
+                f"Лимит {cap} МБ не достигнут. Попробуйте разделить PDF на части.")
+        note += " Проверьте читаемость мелкого текста."
+    elif info.get("scans"):
         note = f"Сжато сканов — {info['scans']}. Проверьте читаемость мелкого текста."
     elif "scans" in info:
         note = "Нет подходящих сканов или повторное сжатие не дало выигрыша."

@@ -743,3 +743,43 @@ def test_edit_routes_to_scan_and_escape_cancels_drag(ui, tmp_path):
     assert not model.dirty
     win.set_mode("select")
     win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_recovery_with_insert_and_undo(ui, fx, tmp_path):
+    import json
+    from pdfmaster.ui.recovery import restore
+    app, _, win = ui
+    tab, _ = open_copy(app, win, fx["act"], tmp_path)
+    m = tab.model
+    m.insert_blank(0)
+    m.rotate_pages([m.pages[-1]["id"]])
+    assert tab.draft.flush()
+    path = tab.draft.directory
+    copy = restore(path, json.loads((path / "draft.json").read_bytes()))
+    assert copy.dirty and copy.path is None and len(copy.pages) == len(m.pages)
+    assert copy.pages[-1]["rot"] == 90
+    assert copy.main not in m.sources
+    m.undo()
+    m.undo()
+    assert not path.exists()
+    m.main_source.user_password = True
+    m.insert_blank(0)
+    assert not tab.draft.flush()
+    assert tab.draft.directory is None
+    m.undo()
+    win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_preview_and_compare(ui, fx, tmp_path):
+    from pdfmaster.ui.compare_dialog import PairDialog
+    from pdfmaster.core.model import DocModel
+    app, _, win = ui
+    tab, path = open_copy(app, win, fx["act"], tmp_path)
+    for dialog in (PairDialog(tab, tab, other=DocModel.open(path).main_source),
+                   PairDialog(tab, tab, options={"target": 1000000})):
+        dialog.show()
+        assert pump(app, until=lambda dialog=dialog: len(dialog.pics) == 2)
+        assert all(not pic.isNull() for pic in dialog.pics)
+        dialog.zoom.setCurrentIndex(2)
+        dialog.reject()
+    win.close_tab(win.tabs.indexOf(tab))
