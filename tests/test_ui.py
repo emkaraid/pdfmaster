@@ -840,3 +840,26 @@ def test_scan_review_long_lines_and_tiny_type(ui, tmp_path):
     finally:
         dlg.reject()
         win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_scan_choose_only_code_fragment(ui, tmp_path):
+    from pdfmaster.ui.scan_dialog import ScanDialog
+    from tests.test_scan import fixture
+    app, _, win = ui
+    tab = win.add_tab(fixture(tmp_path / "code.pdf"))
+    dlg = ScanDialog(tab, tab.view.page_item_at_index(0), [20, 40, 112, 100])
+    dlg.show()
+    try:
+        assert pump(app, until=lambda: dlg.info is not None)
+        dlg.recognized = "АА-КОД-123 слово"
+        dlg.edit.setText("АА-КОД-123 правка")
+        dlg._choose_part(3, "КОД", "CODE")
+        assert dlg.edit.text() == "АА-CODE-123 правка"
+        dlg.edit.undo()
+        assert dlg.edit.text() == "АА-КОД-123 правка"
+        dlg.edit.setText("АА-КОДЫ-123 правка")
+        dlg._choose_part(3, "КОД", "CODE")
+        assert dlg.edit.text() == "АА-КОДЫ-123 правка"
+    finally:
+        dlg.reject()
+        win.close_tab(win.tabs.indexOf(tab))

@@ -798,7 +798,16 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
 
     # 2. Удаление областей (графика, картинки, текст)
     erase = [o for o in objs if o.get("t") in ("erase", "scan")]
+    padded = {}
     if erase:
+        images = None
+        for o in erase:
+            if o["t"] == "scan" and "asset" in o and o.get("id") not in skip:
+                from .scan_patch import padded_patch
+                if images is None:
+                    images = page.get_image_info()
+                obstacles = (other["rect"] for other in objs if other is not o and "rect" in other)
+                padded[id(o)] = padded_patch(page, o, ctx.assets, images, obstacles)
         for o in erase:
             fill = hex_to_rgb(o.get("background", "#ffffff")) if o.get("white", True) else False
             area = fitz.Rect(o.get("selection", o["rect"]))
@@ -835,7 +844,7 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
                 w.write(run)
         elif t == "scan" and "asset" in o:
             from .scan_patch import paint
-            paint(page, w, o, ctx.assets)
+            paint(page, w, o, ctx.assets, padded.get(id(o)))
         elif t == "scan":  # черновики до 1.6
             from .scan import background, layout
             background(page, o)

@@ -8,7 +8,7 @@ from functools import lru_cache
 
 import numpy as np
 import pymupdf as fitz
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from . import fonts
 
@@ -56,6 +56,43 @@ def _slant(alpha):
     return slant
 
 
+def _crossbar(crop):
+    """Где перекладина первой буквы, если OCR предложил и П, и Ц?"""
+    h = crop.height
+    if h < 16 or crop.width < h:
+        return ""
+    # Сравниваем непрерывные штрихи, не суммарную ширину засечек.
+    ink = np.asarray(crop)[:, :h] < 176
+    x = np.arange(1, h+1)
+    streaks = x - np.maximum.accumulate(np.where(ink, 0, x), axis=1)
+    coverage = streaks.max(axis=1)/h
+    diff = coverage[round(.78*h):].max() - coverage[:round(.19*h)].max()
+    return "Ц" if diff > .25 else "П" if diff < -.25 else ""
+
+
+def code_options(text, latin):
+    """Только явный выбор фрагмента кода. Цифры и разделители не меняем."""
+    pattern = r"(?<!\w)\w+(?:[-/]\w+)+(?!\w)"
+    options = []
+    for left, right in zip(re.finditer(pattern, text), re.finditer(pattern, latin)):
+        parts = re.split(r"([-/])", left.group())
+        other = re.split(r"([-/])", right.group())
+        # Конец кода может читаться по-разному. Сверяем до первой
+        # несовпадающей цифры или разделителя, включая цифровую опору.
+        digits = re.findall(r"\d+", left.group())
+        if not digits or digits[:2] != re.findall(r"\d+", right.group())[:2]:
+            continue
+        offset = left.start()
+        for src, alt in zip(parts, other):
+            if (src in "-/" and src != alt) or re.findall(r"\d+", src) != re.findall(r"\d+", alt):
+                break
+            if (offset > left.start() and re.fullmatch("[А-ЯЁа-яё]{2,}", src) and re.fullmatch("[A-Z]{2,}", alt)
+                    and abs(len(src)-len(alt)) <= 1):
+                options.append((offset, src, alt))
+            offset += len(src)
+    return options[:8]
+
+
 def _read(crop, ruled):
     """Не более трёх проходов, без словаря фамилий и подмены похожих символов."""
     wide = crop.width > 25*crop.height
@@ -70,7 +107,10 @@ def _read(crop, ruled):
         sample = crop
         if italic and i == 2:
             # В третьем проходе выпрямляем курсив только на копии для OCR.
-            sample = crop.transform(crop.size, Image.Transform.AFFINE,
+            if any(re.search(r"[А-ЯЁа-яё]+\s+[А-ЯЁ]\.", v) for v in candidates):
+                lang = "rus"
+            sample = ImageOps.expand(crop, (round(crop.height*.15), 0), fill=255)
+            sample = sample.transform(sample.size, Image.Transform.AFFINE,
                                     (1, -.18, .09*crop.height, 0, 1, 0),
                                     resample=Image.Resampling.BILINEAR, fillcolor=255)
         try:
@@ -82,6 +122,8 @@ def _read(crop, ruled):
         # Движок иногда дорисовывает точку к числу без правого поля.
         # Проверяем сам скан. Десятичные разделители внутри числа не трогаем.
         if re.fullmatch(r"[0-9]+[.]", value) and not _trailing_dot(crop):
+            value = value[:-1]
+        if re.fullmatch(r"[А-ЯЁа-яё-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.\.", value) and _trailing_dot(crop):
             value = value[:-1]
         if value in candidates:
             if italic and len(value) > 4:
@@ -194,12 +236,18 @@ def _ink(image):
     return lum, paper, contrast, dark
 
 
-def analyze(image: Image.Image) -> dict:
+def analyze(image: Image.Image, below: Image.Image | None = None) -> dict:
     rgb = np.asarray(image.convert("RGB"))
     lum, paper, contrast, dark = _ink(image)
     h, w = dark.shape
     _, cols = _rules(dark)
-    dy, bands = _line_bands(lum < paper - max(23, contrast*.31))
+    rules = lum
+    if below is not None and below.height:
+        rules = np.vstack((lum, np.asarray(below.convert("L"))))
+    dy, bands = _line_bands(rules < paper - max(23, contrast*.31))
+    bands = [(a, min(b, h)) for a, b in bands if a < h]
+    if not bands:
+        dy = 0
     dark[:, cols] = False
     offsets = _offsets(w, dy)
     if dy:
@@ -211,7 +259,7 @@ def analyze(image: Image.Image) -> dict:
     dark[:lo] = dark[hi:] = False
     ys, xs = np.nonzero(dark)
     ink = [.03, .1, .97, .9]
-    style, text, uncertain, alternatives = {}, "", True, []
+    style, text, uncertain, alternatives, options = {}, "", True, [], []
     if len(xs) >= 5:
         x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()+1), int(ys.max()+1)
         ink = [x0/w, y0/h, x1/w, y1/h]
@@ -238,9 +286,15 @@ def analyze(image: Image.Image) -> dict:
                 # силуэта с оригиналом, включая инициал и форму первой буквы.
                 ranked = []
                 on_rule = bool(bands) and hi-y1 < .07*h
+                first = {v[0] for v in candidates}
+                bar = _crossbar(ocr) if {"Ц", "П"} <= first else ""
                 for candidate in candidates if len(text) <= 35 else candidates[:1]:
                     metrics = suggest_style(crop, candidate, ruled=on_rule)
                     error = metrics.pop("_error", 1.)
+                    if bar and candidate[0] in "ЦП" and candidate[0] != bar:
+                        error += .06
+                    if candidate.endswith(",") and candidate[:-1]+"." in candidates and _trailing_dot(ocr):
+                        error += .035
                     ranked.append((error, candidate, metrics))
                 _, text, style = min(ranked, key=lambda row: row[0])
             except (ValueError, OSError):
@@ -248,6 +302,8 @@ def analyze(image: Image.Image) -> dict:
             alternatives = [v for v in candidates if v != text]
             if latin and latin not in candidates:
                 alternatives.append(latin)
+            if latin:
+                options = code_options(text, latin)
         edge = np.abs(np.diff(trimmed.astype(np.int16), axis=1))
         grad = edge[edge > contrast*.045]
         if grad.size:
@@ -256,7 +312,9 @@ def analyze(image: Image.Image) -> dict:
         style["color"] = "#%02x%02x%02x" % tuple(map(int, color))
     original = np.asarray(image.convert("L"))
     paper_rgb = np.median(rgb[original >= paper], axis=0)
+    rule = next(((a/h, b/h) for a, b in bands if hi <= a <= hi+.08*h), None)
     return dict(ink=ink, style=style, recognized=text, bounds=[lo/h, hi/h], slope=dy/h,
+                rule=rule, code_options=options,
                 uncertain=uncertain, alternatives=alternatives, paper="#%02x%02x%02x" % tuple(map(int, paper_rgb)),
                 tones=paper_tones(rgb, original < paper - max(28., contrast*.45)))
 
@@ -334,6 +392,11 @@ def suggest_style(image, text, ruled=False):
     if h < 6:
         return {}
     alpha = np.clip((paper-lum[y0:y1, x0:x1])/contrast, 0, 1)
+    # У размытой строки ореолы вокруг штрихов завышают оценку жирности.
+    # Сравниваем с таким же мягким образцом. У чёткого текста поправка нулевая.
+    haze = float(np.clip((np.mean((alpha > .1) & (alpha < .9)) - .18) / .4, 0, 1))
+    if haze:
+        alpha = np.maximum(0, alpha - .09*haze)
     sample = np.asarray(Image.fromarray(alpha.astype("float32")).resize((256, 52)))
     slant = _slant(alpha)
     scores = []
@@ -359,6 +422,8 @@ def suggest_style(image, text, ruled=False):
                 for height in heights:
                     ratio = test.width * h / (height * w)
                     glyphs = test.crop((0, 0, test.width, height))
+                    if haze:
+                        glyphs = glyphs.filter(ImageFilter.GaussianBlur(height*.045*haze))
                     values = np.asarray(glyphs.resize(sample.shape[::-1]), dtype=np.float32)/255
                     score = (np.mean(np.abs(sample-values)) + .3*abs(math.log(ratio)) +
                              .45*abs(np.mean(sample)-np.mean(values)))

@@ -244,3 +244,115 @@ def test_numeric_trailing_dot_requires_ink(monkeypatch):
         img = sample("12345"+suffix).crop((0, 0, 240, 150)).convert("L")
         crop = img.crop(Image.fromarray(scan._ink(img)[3]).getbbox())
         assert scan._read(crop, False)[0] == ["12345"+suffix]
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_scan_gray_paper_has_no_white_frame(tmp_path, rotation):
+    """Дробный край на низком разрешении не обнажает выбеленные пиксели."""
+    from pdfmaster.core import scan_patch
+    import numpy as np
+    path = tmp_path / "gray.pdf"
+    area = fitz.Rect(69.25, 80.4, 192.7, 126.35)
+    with fitz.open() as doc:
+        page = doc.new_page(width=320, height=240)
+        photo = Image.new("RGB", (205, 154), "#ababab")
+        ImageDraw.Draw(photo).rectangle((63, 59, 74, 73), fill="black")
+        page.insert_image(page.rect, stream=scan_patch.encode(photo), keep_proportion=False)
+        page.insert_text((91, 108), "OLD", render_mode=3)
+        page.insert_text((91, 150), "LABEL", render_mode=3)
+        page.set_rotation(rotation)
+        doc.save(path)
+    model = DocModel.open(str(path))
+    patch = Image.new("RGB", (256, 96), "#ababab")
+    ImageDraw.Draw(patch).rectangle((95, 31, 134, 64), fill="#202020")
+    data = scan_patch.encode(patch.rotate(rotation, expand=True))
+    model.add_obj(model.pages[0]["id"], dict(
+        t="scan", asset=model.add_asset(data), selection=list(area), rect=list(area),
+        angle=-rotation, bounds=[0, 1], slope=0., ink=[.2, .2, .8, .7], fit={},
+        limit=1., align="left", text="New", percent=100))
+    dest = tmp_path / "result.pdf"
+    saver.save(model.sources, model.job_state(), model.assets, str(dest))
+    with fitz.open(dest) as doc:
+        page = doc[0]
+        text = page.get_text()
+        assert "LABEL" in text and "OLD" not in text and "New" in text
+        for z in [1, 1.25, 3]:
+            clip = (area + (-8, -8, 8, 8)) * page.rotation_matrix
+            pix = page.get_pixmap(matrix=fitz.Matrix(z, z), clip=clip)
+            values = np.frombuffer(pix.samples, dtype=np.uint8)
+            assert values.max() <= 175 and values.min() < 45
+        # Удаляем старые пиксели в самом скане, даже если снять верхний слой.
+        photo = fitz.Pixmap(doc, page.get_images()[0][0])
+        assert min(photo.pixel(68, 66)) > 240
+
+
+def test_partial_underline_does_not_move_text(monkeypatch):
+    from PIL import ImageFilter
+    monkeypatch.setattr(scan, "recognize", lambda *_: "Тест")
+    paper = Image.new("RGB", (640, 116), "#b0b0b0")
+    draw = ImageDraw.Draw(paper)
+    face = ImageFont.truetype(fonts.family_file("serif", italic=True), 66)
+    draw.text((110, 89), "Тест", font=face, anchor="ls", fill="#181818")
+    draw.line((0, 105, 540, 93), fill="#232323", width=5)
+    paper = paper.filter(ImageFilter.GaussianBlur(1.7))
+    info = scan.analyze(paper.crop((0, 0, 640, 100)), paper.crop((0, 100, 640, 116)))
+    assert .12 < info["ink"][0] < .24
+    assert .88 < info["bounds"][1] < 1
+    assert info["slope"] == pytest.approx(-.14, abs=.04)
+
+
+def test_crossbar_position_and_code_choices():
+    for y, expected in [(3, "П"), (55, "Ц")]:
+        crop = Image.new("L", (180, 60), "white")
+        draw = ImageDraw.Draw(crop)
+        for x in (4, 44):
+            draw.rectangle((x, 0, x+5, 59), fill=0)
+        draw.line((4, y, 49, y), fill=0, width=5)
+        assert scan._crossbar(crop) == expected
+    assert scan._crossbar(Image.new("L", (90, 60), "white")) == ""
+    assert scan.code_options("Блок АА-ВЕК-42/7 ГОСТ", "Block AA-VEK-42/7 GOST") == [(8, "ВЕК", "VEK")]
+    assert not scan.code_options("АА-ВЕК-42/7", "AA-VEK-41/7")
+    assert not scan.code_options("АА-ВЕК-42/7", "AA-VE5-42/7")
+
+
+def test_rule_cleanup_keeps_cell_edge_and_caption():
+    from pdfmaster.core import scan_patch
+    paper = Image.new("RGB", (410, 120), "#bbbbbb")
+    draw = ImageDraw.Draw(paper)
+    draw.rectangle((0, 75, 409, 81), fill="#666666")
+    draw.rectangle((31, 0, 35, 119), fill="#111111")
+    draw.rectangle((165, 52, 171, 84), fill="#111111")
+    draw.rectangle((165, 88, 174, 98), fill="#111111")
+    info = dict(rule=(75/120, 82/120), slope=0., bounds=[0, 75/120], ink=[.2,.35,.8,75/120])
+    result = scan_patch._clean_rule(paper, paper.copy(), info)
+    assert result.getpixel((168, 78)) == (102,)*3
+    assert result.getpixel((168, 83)) == (187,)*3
+    for rect in [(0,0,50,120), (0,87,410,120)]:
+        assert paper.crop(rect).tobytes() == result.crop(rect).tobytes()
+
+
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_wrap_scan_roundtrip(tmp_path, angle):
+    from pdfmaster.core import scan_patch
+    model = fixture(tmp_path / "sample.pdf")
+    r = [50,120,190,195] if angle % 180 == 0 else [50,120,125,260]
+    obj = dict(t="scan", angle=angle, selection=r, ink=[.05,.45,.86,.79],
+               bounds=[0,.9], slope=0., fit={"em":1.3}, limit=1., align="left",
+               family="ptserif", text="Первая вторая", percent=100,
+               soft=.01, color="#181818", adaptive=True, wrap=True, plain=False)
+    paper = Image.new("RGB", (280,150), "#bfbfbf")
+    details = {}
+    patch, obj["rect"], ratio = scan_patch.render(obj, dict(context=paper,clean=paper), details)
+    assert details["rows"] == 2 and ratio > .75
+    assert scan_patch._runs(dict(obj, wrap=False))[2] < ratio
+    assert len(scan_patch._runs(dict(obj, text="БЛОК-12345-ABCD"))[0]) == 1
+    assert patch.crop((0,135,280,150)).tobytes() == paper.crop((0,135,280,150)).tobytes()
+    obj["asset"] = model.add_asset(scan_patch.encode(patch))
+    model.add_obj(model.pages[0]["id"], obj)
+    out = tmp_path / "out.pdf"
+    saver.save(model.sources, model.job_state(), model.assets, str(out))
+    with fitz.open(out) as doc:
+        page = doc[0]
+        assert " ".join(page.get_text(clip=r).split()) == obj["text"]
+        for word in obj["text"].split():
+            assert len(page.search_for(word)) == 1

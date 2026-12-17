@@ -65,7 +65,7 @@ class ScanDialog(QDialog):
         entry = QHBoxLayout()
         entry.addWidget(self.edit, 1)
         self.readings = QPushButton("Варианты")
-        self.readings.setToolTip("Выбрать другой вариант распознавания всей строки")
+        self.readings.setToolTip("Посмотреть варианты распознавания строки и частей кода")
         self.readings.setAutoDefault(False)
         self.readings.hide()
         entry.addWidget(self.readings)
@@ -106,7 +106,11 @@ class ScanDialog(QDialog):
         self.expand = QCheckBox("Расширять")
         self.expand.setToolTip("Использовать свободное место справа от выделения")
         self.expand.setChecked(self.obj.get("expand", True))
+        self.wrap = QCheckBox("Перенос")
+        self.wrap.setChecked(self.obj.get("wrap", True))
+        self.wrap.setToolTip("Разрешить две строки внутри поля, если так буквы будут крупнее")
         row.addWidget(self.expand)
+        row.addWidget(self.wrap)
         row.addWidget(self.soft)
         row.addWidget(self.center)
         row.addWidget(self.white)
@@ -144,7 +148,7 @@ class ScanDialog(QDialog):
         self.edit.textChanged.connect(self._schedule)
         self.family.currentIndexChanged.connect(self._schedule)
         self.percent.valueChanged.connect(self._schedule)
-        for option in (self.bold, self.white, self.center, self.italic, self.expand, self.soft):
+        for option in (self.bold, self.white, self.center, self.italic, self.expand, self.soft, self.wrap):
             option.toggled.connect(self._schedule)
         self.family.setEnabled(False)
         self.bold.setEnabled(False)
@@ -194,6 +198,13 @@ class ScanDialog(QDialog):
         self.recognized = self.info["recognized"]
         if self.info.get("alternatives"):
             menu = QMenu(self.readings)
+            for offset, src, alt in self.info.get("code_options", []):
+                action = menu.addAction(f"Только в коде     {src} → {alt}")
+                action.triggered.connect(lambda checked=False, i=offset, s=src, t=alt:
+                                         self._choose_part(i, s, t))
+            if not menu.isEmpty():
+                menu.addSeparator()
+                menu.addSection("Заменить всю строку")
             for value in [self.recognized, *self.info["alternatives"]]:
                 if len(value) > self.edit.maxLength():
                     continue
@@ -241,6 +252,10 @@ class ScanDialog(QDialog):
             self.edit.home(True)
         if self.existing:
             self.note.setText("Измените текст или верните исходный фрагмент.")
+        elif self.info.get("rule") and self.info["rule"][1] >= 1:
+            self.note.setText("Рамка обрезает линию. Чтобы убрать следы букв, выделите строку чуть ниже, вместе с линией.")
+        elif self.info.get("code_options"):
+            self.note.setText("Сверьте код с оригиналом. В «Вариантах» можно заменить только часть кода на латиницу.")
         elif self.recognized and self.info.get("uncertain"):
             self.note.setText("Возможны ошибки распознавания. Сверьте буквы, цифры и знаки с оригиналом.")
         elif self.recognized:
@@ -248,6 +263,19 @@ class ScanDialog(QDialog):
         else:
             self.note.setText("Введите замену вручную или выделите одну строку с небольшим запасом.")
         self._refresh()
+
+    def _choose_part(self, offset, src, alt):
+        text = self.edit.text()
+        if (text[:offset+len(src)] != self.recognized[:offset+len(src)] or not text.startswith(src, offset)
+                or text[offset+len(src):offset+len(src)+1] not in ("-", "/", " ", "")):
+            self.note.setText("Начало строки изменилось. Проверьте и исправьте код вручную.")
+            return
+        if len(text)-len(src)+len(alt) > self.edit.maxLength():
+            self.note.setText("Строка слишком длинная для замены.")
+            return
+        self.edit.setFocus()
+        self.edit.setSelection(offset, len(src))
+        self.edit.insert(alt)
 
     def _choose(self, value):
         self.edit.setFocus()
@@ -274,6 +302,7 @@ class ScanDialog(QDialog):
         text = self.edit.text().strip()
         style = self.info["style"]
         self.obj.update(text=text, selection=self.selection, ink=self.info["ink"],
+                        adaptive=True, wrap=self.wrap.isChecked(),
                         fit=style, slope=self.info.get("slope", 0.), bounds=self.info["bounds"], color=style.get("color", "#101010"),
                         italic=self.italic.isChecked(), expand=self.expand.isChecked(),
                         limit=self.info["limit"] if self.expand.isChecked() else 1.,
@@ -285,15 +314,23 @@ class ScanDialog(QDialog):
         small = False
         try:
             if text:
-                self.patch, rect, ratio = scan_patch.render(self.obj, self.info)
+                details = {}
+                self.patch, rect, ratio = scan_patch.render(self.obj, self.info, details)
                 self.obj["rect"] = rect
                 before, after = scan_patch.compare(self.patch, self.info)
                 self._show(self.original, before)
                 self._show(self.result, after)
                 small = ratio < .60
-                if ratio < .97:
+                if small:
+                    self.hint.setText(f"Осталось {ratio:.0%} размера. Сократите текст или выделите поле шире. "
+                                      "Проверьте читаемость перед применением.")
+                elif details["rows"] > 1:
+                    self.hint.setText(f"Две строки, размер {ratio:.0%}. Чтобы оставить одну строку, снимите «Перенос».")
+                elif ratio < .97:
                     self.hint.setText(f"Текст уменьшен до {ratio:.0%} выбранного размера. "
                                       "Проверьте границы поля или сократите строку.")
+                elif details["width"] < .99:
+                    self.hint.setText(f"Ширина букв уменьшена до {details['width']:.0%}, высота сохранена.")
                 elif self.patch.width > self.info["original"].width:
                     self.hint.setText("Строка продолжена вправо. Проверьте соседние поля перед сохранением копии.")
                 else:

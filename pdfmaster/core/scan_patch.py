@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import math
+from itertools import accumulate
 
 import numpy as np
 import pymupdf as fitz
@@ -28,12 +29,13 @@ def _paper(image, bounds, slope=0.):
     _, cols = scan._rules(dark)
     h, w = dark.shape
     band = _band(h, w, bounds, slope)
-    mask = lum < level - max(23, contrast * .21)
+    threshold = level - max(16, contrast * .14)
+    mask = lum < threshold
     mask &= band
     if not mask.any():
         return image.copy()
     # Небольшой запас вокруг размытых краёв.
-    radius = max(1, min(5, round(h*.02)))
+    radius = max(1, min(8, round(h*.04)))
     for _ in range(radius):
         mask[1:] |= mask[:-1]
         mask[:-1] |= mask[1:]
@@ -44,7 +46,7 @@ def _paper(image, bounds, slope=0.):
     clean = ~mask
     clean &= band
     clean[:, cols] = False
-    clean &= lum >= level - max(23, contrast*.21)
+    clean &= lum >= threshold
     rgb = np.array(image)
     if not clean.any():
         rgb[mask] = int(level)
@@ -53,9 +55,14 @@ def _paper(image, bounds, slope=0.):
     # подмешиваются детерминированно, чтобы превью и сохранение совпадали.
     blur = ImageFilter.BoxBlur(max(3, h*.12))
     count = np.asarray(Image.fromarray(clean.astype('uint8')*255).filter(blur))
-    colors = np.asarray(Image.fromarray(rgb * clean[..., None]).filter(blur))
-    base = colors.astype(np.float32)*255 / np.maximum(count[..., None], 1)
-    base[count < 24] = np.mean(rgb[clean], axis=0)
+    # Усредняем отклонения от цвета бумаги, иначе округление при малом
+    # числе образцов оставляет пятна по контурам прежних букв.
+    tone = np.mean(rgb[clean], axis=0).round().astype(np.int16)
+    delta = (rgb-tone).clip(-31, 31) * 4
+    values = np.where(clean[..., None], delta, 0) + 128
+    colors = np.asarray(Image.fromarray(values.astype('uint8')).filter(blur), dtype=np.float32)
+    base = tone + (colors-128)*63.75 / np.maximum(count[..., None], 1)
+    base[count < 24] = tone
     # Переносим мелкие участки фактуры, а не независимый шум на каждом пикселе.
     step = max(2, min(h, w, round(.045*h)))
     blocks = Image.fromarray(clean.astype('uint8')*255).filter(ImageFilter.BoxBlur(step//2))
@@ -72,7 +79,68 @@ def _paper(image, bounds, slope=0.):
         donors = rng.integers(len(by), size=len(y))
         dy, dx = by[donors], bx[donors]
     grain = (rgb[dy, dx]-base[dy, dx]).clip(-23, 23)
-    rgb[y, x] = (base[y, x]+grain).clip(0, 255)
+    # Смягчаем границу только на чистой бумаге вокруг букв.
+    weight = Image.fromarray(mask.astype("uint8")*255).filter(ImageFilter.BoxBlur(radius))
+    blend = np.minimum(1., np.asarray(weight)[y, x].astype(np.float32)/225)
+    blend[lum[y, x] < threshold] = 1.
+    fill = base[y, x]+grain
+    rgb[y, x] = (fill*blend[:, None] + rgb[y, x]*(1-blend[:, None])).clip(0, 255).round()
+    return Image.fromarray(rgb)
+
+
+def _clean_rule(original, cleaned, info):
+    """Убираем узкие наплывы от букв на линейке. Не продолжаем её за концы."""
+    rule = info.get("rule")
+    if not rule or rule[1] >= 1 or info["bounds"][1]-info["ink"][3] > .035:
+        return cleaned
+    w, h = original.size
+    top, end = (round(v*h) for v in rule)
+    if end-top < 2:
+        return cleaned
+    lum, level, contrast, _ = scan._ink(original)
+    offset = scan._offsets(w, info["slope"]*h)
+    x = np.arange(w)
+    start = round(info["bounds"][1]*h)
+    rows = np.arange(start, min(h, end+round(.065*h)))[:, None] + offset
+    y = rows.clip(0, h-1)
+    strip = lum[y, x].astype(np.float32)
+    profile = np.median(strip, axis=1, keepdims=True)
+    # Наплыв должен пересекать штрих и иметь продолжение в букве сверху.
+    excess = strip < profile - max(22, contrast*.21)
+    limit = min(len(strip), end-start)
+    above = lum[(start-2+offset).clip(0, h-1), x] < level - contrast*.52
+    connected = above & excess[:limit].any(axis=0)
+    # Вертикальные границы ячеек проходят через полосу целиком.
+    connected &= (lum < level-contrast*.42).mean(axis=0) < .78
+    groups = np.flatnonzero(connected)
+    if not groups.size:
+        return cleaned
+    rgb = np.array(cleaned)
+    radius = max(2, round(.04*h))
+    usable = (strip[:limit].min(axis=0) < level-contrast*.32) & ~excess.any(axis=0)
+    for group in np.split(groups, np.flatnonzero(np.diff(groups) > radius)+1):
+        if group[-1]-group[0] > .14*h:
+            continue
+        # У пересечения с границей ячейки или на конце линии образца нет.
+        left = group[0] - np.arange(radius, 3*radius)
+        right = group[-1] + np.arange(radius, 3*radius)
+        left, right = left[left >= 0], right[right < w]
+        left, right = left[usable[left]], right[usable[right]]
+        if not len(left) or not len(right):
+            continue
+        left, right = left[0], right[0]
+        idx = x[left+1:right]
+        t = (idx-left)/(right-left)
+        patch = (rgb[y[:, left], left][:, None]*(1-t[None, :, None]) +
+                 rgb[y[:, right], right][:, None]*t[None, :, None])
+        delta = (profile-strip[:, idx])/contrast
+        amount = np.clip((delta-.06)*6, 0, 1)
+        amount[limit:] = np.minimum.accumulate(amount[limit:], axis=0)
+        amount[:, (lum[:, idx] < level-contrast*.42).mean(axis=0) >= .78] = 0
+        amount[(rows[:, idx] < 0) | (rows[:, idx] >= h)] = 0
+        i, j = np.nonzero(amount)
+        yy, xx = y[i, idx[j]], idx[j]
+        rgb[yy, xx] = np.round(rgb[yy, xx] + (patch[i, j]-rgb[yy, xx])*amount[i, j, None])
     return Image.fromarray(rgb)
 
 
@@ -97,7 +165,7 @@ def prepare(image, width, info):
     cleaned = _paper(original, info['bounds'], info.get('slope', 0.))
     info['limit'] = 1 + room/width
     info['soft'] = info['style'].get('soft', 0.)/h
-    info['clean'] = cleaned
+    info['clean'] = _clean_rule(original, cleaned, info)
     info['original'] = original
     info['context'] = image.crop((0, 0, width+room, h)).resize(
         (round(dims[0]*info['limit']), dims[1]), Image.Resampling.LANCZOS)
@@ -108,7 +176,42 @@ def compare(patch, info):
     return encode(before), encode(patch)
 
 
-def _run(obj):
+def _fit_rows(style, text, obj, requested, height, width, field_width, asc, desc):
+    """Сначала сохраняем высоту, потом сравниваем одну и две строки."""
+    stretch = style.hscale
+    advance = [style.advance(ch) for ch in text]
+    total = sum(advance)
+    limit = min(requested, height*.99/max(.1, asc+desc))
+    if not obj.get("adaptive"):
+        return [text], min(limit, width*.985/max(.01, total)), 0.
+
+    def fit(max_width, cap, available):
+        # Не сжимаем уже узкий шрифт повторно до нечитаемых пропорций.
+        squeeze = min(1., max(.85, .79/stretch, available*.98/max(.01, max_width*cap)))
+        return min(cap, available*.98/max(.01, max_width*squeeze)), squeeze
+
+    size, squeeze = fit(total, limit, width)
+    rows, step = [text], 0.
+    if obj.get("wrap") and size < requested*.90 and " " in text:
+        # Ищем сбалансированный перенос за один проход. Коды и числа
+        # внутри слова не разрываем, повторные пробелы не удаляем.
+        cuts = [(max(pos, total-pos-advance[i]), i)
+                for i, pos in enumerate(accumulate(advance[:-1], initial=0.))
+                if text[i] == " " and 0 < i < len(text)-1 and text[i-1] != " " and text[i+1] != " "]
+        if cuts:
+            longest, cut = min(cuts)
+            leading = max(1.05, asc+desc+.16)
+            cap = min(requested, height*.97/(asc+desc+leading))
+            # Вне рамки свободное место проверено только на высоте исходной строки.
+            pair_size, pair_squeeze = fit(longest, cap, field_width)
+            if pair_size > size*1.12:
+                rows = [text[:cut], text[cut+1:]]
+                size, squeeze, step = pair_size, pair_squeeze, leading*pair_size
+    style.hscale *= squeeze
+    return rows, size, step
+
+
+def _runs(obj):
     from .bake import Run, text_obj_style
     style = text_obj_style(obj)
     text = obj["text"]
@@ -129,47 +232,52 @@ def _run(obj):
     lo, hi = (v*h for v in obj['bounds'])
     space = obj['limit']*w
     start = a*w if obj['align'] == 'left' else 0
-    style.size = min(requested, (hi-lo)*.99/max(.1, asc+desc),
-                     (space-start)*.985/max(.01, style.width(text)))
+    rows, style.size, step = _fit_rows(style, text, obj, requested, hi-lo, space-start, w-start, asc, desc)
+    if step:
+        space = w
     if style.size <= 0:
         raise ValueError("Обведите строку с небольшим запасом.")
-    length = style.width(text)
-    if obj['align'] == 'center':
-        start = max(0, (w-length)/2)
     baseline = h*(b+(d-b)*fit.get('baseline', .8))
-    base = max(lo+asc*style.size, min(hi-desc*style.size, baseline))
-    used = min(space, max(w, start+length+style.size*.08))
+    base = max(lo+asc*style.size, min(hi-desc*style.size-step, baseline-step))
     slope = obj.get("slope", 0.)*h/w
-    origin = fitz.Point(box.x0+start, box.y0+base+slope*(start-w/2)) * ~m
-    box.x1 = box.x0+used
     angle = math.radians(obj['angle']) + math.atan(slope)
-    glyphs = []
-    x = 0.
-    for ch in text:
-        glyphs.append((ch, x))
-        x += style.advance(ch)
-    run = Run(style, glyphs, tuple(origin), (math.cos(angle), math.sin(angle)))
-    return run, list(box * ~m), style.size/requested
+    runs, used = [], w
+    for i, row in enumerate(rows):
+        if obj['align'] == 'center':
+            start = max(0, (w-style.width(row))/2)
+        origin = fitz.Point(box.x0+start, box.y0+base+i*step+slope*(start-w/2)) * ~m
+        glyphs, x = [], 0.
+        for ch in row:
+            glyphs.append((ch, x))
+            x += style.advance(ch)
+        used = max(used, start+x+style.size*.08)
+        runs.append(Run(style, glyphs, tuple(origin), (math.cos(angle), math.sin(angle))))
+    box.x1 = box.x0+min(space, used)
+    return runs, list(box * ~m), style.size/requested
 
 
-def render(obj, info):
+def render(obj, info, details=None):
     """Один и тот же растровый слой для диалога, просмотра, печати и записи."""
     from .bake import BakeContext, Writer, Run
-    run, rect, ratio = _run(obj)
+    runs, rect, ratio = _runs(obj)
+    if details is not None:
+        details.update(rows=len(runs), width=runs[0].style.hscale/obj['fit'].get('stretch', 1.))
     mat = fitz.Matrix(1, 1).prerotate(-obj['angle'])
     box = fitz.Rect(rect) * mat
     source = info['clean']
     width = max(source.width, round(source.width*box.width/(fitz.Rect(obj['selection'])*mat).width))
     h = source.height
-    local = fitz.Point(run.origin)*mat - box.tl
     with fitz.open() as doc:
         page = doc.new_page(width=box.width, height=box.height)
-        direction = fitz.Point(run.d)*mat
-        Writer(page, BakeContext()).write(Run(run.style, run.glyphs, tuple(local), tuple(direction)))
+        writer = Writer(page, BakeContext())
+        for run in runs:
+            local = fitz.Point(run.origin)*mat - box.tl
+            direction = fitz.Point(run.d)*mat
+            writer.write(Run(run.style, run.glyphs, tuple(local), tuple(direction)))
         pix = page.get_pixmap(matrix=fitz.Matrix(width/box.width, h/box.height), alpha=True)
         mask = Image.frombytes('L', (pix.width, pix.height), pix.samples[3::4]).crop((0, 0, width, h))
     if obj['soft']:
-        mask = mask.filter(ImageFilter.GaussianBlur(min(6., h*obj['soft'])))
+        mask = mask.filter(ImageFilter.GaussianBlur(min(6., h*obj['soft']*min(1., ratio))))
     # Единое RGB-изображение исключает тёмный стык на границе маски в PDF.
     patch = info['context'].crop((0, 0, width, h))
     patch.paste(source, (0, 0))
@@ -187,11 +295,60 @@ def encode(image):
     return buf.getvalue()
 
 
-def paint(page, writer, obj, assets):
+def scan_pixels(source, matrix, clip, images, rect, **kwargs):
+    # На слегка повёрнутых фото MuPDF при первом чтении узкого
+    # клипа иногда размывает его по вертикали. После декодирования
+    # повторный рендер из кэша резкий. Повторяем только для косых фото.
+    for img in images:
+        a, b, c, d, _, _ = img["transform"]
+        if (a*b or c*d) and rect.intersects(img["bbox"]):
+            source.get_pixmap(matrix=matrix, clip=clip, alpha=False, **kwargs)
+            break
+    return source.get_pixmap(matrix=matrix, clip=clip, alpha=False, **kwargs)
+
+
+def padded_patch(page, obj, assets, images, obstacles):
+    """MuPDF выбеливает целые пиксели, в том числе за краем выделения.
+
+    Добавляем узкую кайму из исходного листа только СНАРУЖИ готовой
+    замены. Саму область удаления не уменьшаем. В историю кайма не идёт.
+    """
+    rect = fitz.Rect(obj["rect"])
+    dx = dy = 0.
+    for img in images:
+        if not rect.intersects(img["bbox"]):
+            continue
+        a, b, c, d, _, _ = img["transform"]
+        dx = max(dx, abs(a)/img["width"] + abs(c)/img["height"])
+        dy = max(dy, abs(b)/img["width"] + abs(d)/img["height"])
+    if not dx or not dy:
+        return None
+    patch = Image.open(io.BytesIO(assets[obj["asset"]]))
+    angle = int(obj["angle"]) % 360
+    width, height = patch.size if angle % 180 == 0 else patch.size[::-1]
+    sx, sy = width/rect.width, height/rect.height
+    px, py = min(32, math.ceil(2*dx*sx)), min(32, math.ceil(2*dy*sy))
+    outer = rect + (-px/sx, -py/sy, px/sx, py/sy)
+    if any(outer.intersects(other) for other in obstacles):
+        return None
+    # В неповёрнутых координатах листа совмещаем пиксельные сетки.
+    matrix = page.derotation_matrix * fitz.Matrix(sx, 0, 0, sy, -outer.x0*sx, -outer.y0*sy)
+    pix = scan_pixels(page, matrix, outer * page.rotation_matrix, images, outer, annots=False)
+    if not pix.width or not pix.height:
+        return None
+    border = Image.new("RGB", (width+2*px, height+2*py), "white")
+    border.paste(Image.frombytes("RGB", (pix.width, pix.height), pix.samples), (pix.x, pix.y))
+    border.paste(patch.rotate(-angle, expand=True) if angle else patch, (px, py))
+    return outer, encode(border)
+
+
+def paint(page, writer, obj, assets, padded=None):
     # Изображение поворачивается вместе с координатами поискового слоя.
-    page.insert_image(fitz.Rect(obj['rect']), stream=assets[obj['asset']],
-                      rotate=int(-obj['angle']) % 360, keep_proportion=False)
-    writer.write(_run(obj)[0], invisible=True)
+    rect, data = padded or (fitz.Rect(obj["rect"]), assets[obj["asset"]])
+    page.insert_image(rect, stream=data, rotate=0 if padded else int(-obj['angle']) % 360,
+                      keep_proportion=False)
+    for run in _runs(obj)[0]:
+        writer.write(run, invisible=True)
 
 
 def erase_rect(obj):

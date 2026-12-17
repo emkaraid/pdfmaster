@@ -146,16 +146,22 @@ class Worker:
             m = self._matrix(page, extra, 1.)
             box = clip * m
             scale = min(12., 2000 / box.width, 240 / box.height)
-            from ..core.scan_patch import encode, prepare
+            from ..core.scan_patch import encode, prepare, scan_pixels
             # Правую часть анализируем только для проверки свободного места.
             edge = (page.rect * m).x1
             right = min(edge, box.x1 + min(box.width*1.5, 2000/scale))
-            full = fitz.Rect(box.x0, box.y0, right, box.y1) * ~m
-            pix = dl.get_pixmap(matrix=self._matrix(page, extra, scale), clip=full, alpha=False)
+            # Захватываем край линейки, даже если выделение закончилось
+            # посередине штриха. Этот запас не попадает в саму правку.
+            bottom = min((page.rect * m).y1, box.y1 + box.height * .16)
+            full = fitz.Rect(box.x0, box.y0, right, bottom) * ~m
+            matrix = self._matrix(page, extra, scale)
+            pix = scan_pixels(dl, matrix, full, page.get_image_info(), full * page.derotation_matrix)
             image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            width = min(pix.width, (box * fitz.Matrix(scale, scale)).irect.width)
-            info = analyze(image.crop((0, 0, width, pix.height)))
-            prepare(image, width, info)
+            selected = (box * fitz.Matrix(scale, scale)).irect
+            width, height = min(image.width, selected.width), min(image.height, selected.height)
+            info = analyze(image.crop((0, 0, width, height)),
+                           image.crop((0, height, width, image.height)))
+            prepare(image.crop((0, 0, image.width, height)), width, info)
             info["limit"] = min(info["limit"], max(1., (right-box.x0)/box.width))
             return ("scan", rid, info, encode(info["original"]))
         if kind == "lines":
