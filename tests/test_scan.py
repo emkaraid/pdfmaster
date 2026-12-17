@@ -84,3 +84,88 @@ def test_unavailable_ocr_still_permits_manual_text(monkeypatch):
     obj = {"angle": 0, "rect": [0, 0, 90, 15], "text": "Ручной ввод", "background": info["paper"],
            "ink": info["ink"]}
     assert scan.preview(obj).startswith(b"\x89PNG")
+
+
+def test_budget():
+    from pdfmaster.render.budget import economical
+    assert economical(2, 0) and economical(8, 4*1024**3)
+    assert not economical(4, 8*1024**3)
+
+
+def test_paper_and_italic():
+    import numpy as np
+    from pdfmaster.core import scan_patch
+    rng = np.random.default_rng(42)
+    paper = rng.integers(175, 193, (130, 620), dtype='uint8')
+    img = Image.fromarray(paper).convert("RGB")
+    draw = ImageDraw.Draw(img)
+    face = ImageFont.truetype(fonts.family_file("serif", italic=True), 72)
+    draw.text((20, 84), "Летняя практика", font=face, anchor="ls", fill="black")
+    draw.line((0, 110, 620, 110), fill="black", width=4)
+    info = scan.analyze(img)
+    assert info["bounds"][1] < 1
+    assert scan.suggest_style(img.crop((0, 0, 620, 105)), "Летняя практика")["italic"]
+    scan_patch.prepare(img, img.width, info)
+    after = np.array(info['clean'])[:, :, 0]
+    assert np.array_equal(after[108:], np.asarray(img)[108:, :, 0])
+    assert np.array_equal(after[:15], paper[:15])
+    removed = np.asarray(img.convert("L"))[:100] < 80
+    assert after[:100][removed].std() > 2
+    assert after[:100][removed].min() > 135
+
+
+def test_neighbour_stops_extension():
+    from pdfmaster.core import scan_patch
+    image = sample()
+    info = scan.analyze(image.crop((0, 0, 240, 150)))
+    scan_patch.prepare(image, 240, info)
+    assert 400 < info['limit']*240 < 500
+
+
+@pytest.mark.parametrize('angle', [0, 90, 180, 270])
+def test_patch_roundtrip(tmp_path, angle):
+    import numpy as np
+    from pdfmaster.core import scan_patch
+    dest = tmp_path / "edited.pdf"
+    model = fixture(tmp_path / "sample.pdf")
+    ref = model.pages[0]
+    w = Worker()
+    w.sources.update(model.sources)
+    selection = [20, 40, 112, 100]
+    _, _, info, _ = w.handle(("scan", 1, ref["src"], 0, angle, selection))
+    obj = dict(t="scan", angle=angle, selection=selection, ink=[.05,.2,.9,.8], fit={}, bounds=[0,1],
+               limit=1., family="serif", bold=True, italic=True, color="#141418", align="left",
+               percent=100, plain=False, soft=.012, text="Май")
+    patch, obj["rect"], ratio = scan_patch.render(obj, info)
+    png = scan_patch.encode(patch)
+    obj['asset'] = model.add_asset(png)
+    model.add_obj(ref['id'], obj)
+    model.undo()
+    model.redo()
+    saver.save(model.sources, model.job_state(), model.assets, str(dest))
+    with fitz.open(dest) as doc:
+        page = doc[0]
+        assert "Май" in page.get_text() and "12345" not in page.get_text()
+        pix = page.get_pixmap(matrix=fitz.Matrix(2,2), clip=selection)
+        rendered = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+        expected = patch.rotate(-angle, expand=True).resize(rendered.size)
+        assert np.mean(np.abs(np.asarray(rendered, dtype=float)-np.asarray(expected))) < 8
+
+
+def test_scan_bounded_work_buffer_and_preview(tmp_path):
+    from pdfmaster.core import scan_patch
+    model = fixture(tmp_path / 'base.pdf')
+    w = Worker()
+    w.sources.update(model.sources)
+    r = [20, 40, 112, 100]
+    a = w.handle(("scan", 1, model.main, 0, 0, r))[2]
+    assert a['context'].height <= 160 and a['context'].width <= 2001
+    obj = dict(text="Длинная строка", angle=0, selection=r, ink=a["ink"], fit=a['style'],
+               bounds=a["bounds"], limit=a['limit'], family="serif", italic=True, color="#171717",
+               align='left', percent=100, plain=False, soft=.012)
+    patch, rect, ratio = scan_patch.render(obj, a)
+    assert r[2] < rect[2] < 218 and ratio < 1
+    assert patch.mode == 'RGB'
+    assert all(Image.open(io.BytesIO(png)).size == patch.size for png in scan_patch.compare(patch, a))
+    obj.update(limit=1., plain=True, soft=0.)
+    assert scan_patch.render(obj, a)[1] == r

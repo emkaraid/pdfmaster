@@ -230,7 +230,8 @@ class ThumbPanel(QListWidget):
             self._pending.discard(pid)
 
         self.tab.service.submit("render", (ref["src"], ref["idx"], ref["rot"], objs, [], scale, None),
-                                sids=[ref["src"]], priority=5 + self.tab.model.page_index(pid) * 0.001,
+                                sids=[ref["src"]], aids=[o["asset"] for o in objs if "asset" in o],
+                                priority=5 + self.tab.model.page_index(pid) * 0.001,
                                 key=("thumb", id(self), pid), callback=done, errback=fail)
 
     # ------------------------------------------------------------ построение

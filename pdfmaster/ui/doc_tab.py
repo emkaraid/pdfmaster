@@ -374,7 +374,7 @@ class DocTab(QWidget):
                 self._lines[k] = []
 
             self.service.submit("lines", (ref["src"], ref["idx"], objs), sids=[ref["src"]], priority=-5,
-                                callback=done, errback=fail)
+                                aids=[o["asset"] for o in objs if "asset" in o], callback=done, errback=fail)
         return None
 
     # ------------------------------------------------------------ изменения модели
@@ -913,7 +913,8 @@ class DocTab(QWidget):
             self.searchbar.count.setText("ошибка")
 
         sids = sorted({r["src"] for r in self.model.pages})
-        self.service.submit("search", (items, query), sids=sids, priority=-3, key=("search", id(self)),
+        aids = {o["asset"] for *_, objs in items for o in objs if "asset" in o}
+        self.service.submit("search", (items, query), sids=sids, aids=aids, priority=-3, key=("search", id(self)),
                             callback=done, errback=fail)
 
     def _show_search(self) -> None:

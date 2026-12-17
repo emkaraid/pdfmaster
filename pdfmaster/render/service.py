@@ -14,6 +14,7 @@ import threading
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from .budget import WORKERS
 from .worker import worker_main
 
 
@@ -54,7 +55,7 @@ class RenderService(QObject):
 
     def __init__(self, workers: int | None = None, parent=None):
         super().__init__(parent)
-        n = workers or max(2, min(3, (os.cpu_count() or 4) // 3))
+        n = workers or WORKERS
         self._ctx = mp.get_context("spawn")
         self._ids = itertools.count(1)
         self._seq = itertools.count()

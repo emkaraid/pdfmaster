@@ -302,7 +302,7 @@ class Writer:
             self._subst[path] = (name, xref)
         return self._subst[path]
 
-    def write(self, run: Run) -> None:
+    def write(self, run: Run, *, invisible=False) -> None:
         glyphs = [(" " if ch == "\t" else ch, s) for ch, s in run.glyphs if ch not in "\n\r"]
         if not glyphs:
             return
@@ -381,7 +381,7 @@ class Writer:
         r, g, b = st.color
         content = "\n".join([
             "q BT",
-            f"{_fmt(r)} {_fmt(g)} {_fmt(b)} rg 0 Tr 0 Tc 0 Tw 100 Tz 0 Ts",
+            f"{_fmt(r)} {_fmt(g)} {_fmt(b)} rg {3 if invisible else 0} Tr 0 Tc 0 Tw 100 Tz 0 Ts",
             f"/{res} {_fmt(size)} Tf",
             f"{_fmt(vx * hs)} {_fmt(vy * hs)} {_fmt(-vy + k * vx)} {_fmt(vx + k * vy)} {_fmt(tx)} {_fmt(ty)} Tm",
             "[" + " ".join(items) + "] TJ",
@@ -803,7 +803,7 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
             fill = hex_to_rgb(o.get("background", "#ffffff")) if o.get("white", True) else False
             if o["t"] == "scan":
                 fill = False
-            page.add_redact_annot(fitz.Rect(o["rect"]), fill=fill, cross_out=False)
+            page.add_redact_annot(fitz.Rect(o.get("selection", o["rect"])), fill=fill, cross_out=False)
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS,
                               graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                               text=fitz.PDF_REDACT_TEXT_REMOVE)
@@ -829,7 +829,10 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
             runs, _, _ = text_obj_layout(o)
             for run in runs:
                 w.write(run)
-        elif t == "scan":
+        elif t == "scan" and "asset" in o:
+            from .scan_patch import paint
+            paint(page, w, o, ctx.assets)
+        elif t == "scan":  # черновики до 1.6
             from .scan import background, layout
             background(page, o)
             w.write(layout(o))

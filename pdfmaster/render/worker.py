@@ -12,6 +12,7 @@ from collections import OrderedDict
 
 import pymupdf as fitz
 
+from .budget import ECONOMY
 from ..core import saver
 from ..core.bake import BakeContext, bake_page
 from ..core.model import Source
@@ -45,8 +46,8 @@ class Worker:
     def __init__(self):
         self.sources: dict[str, Source] = {}
         self.assets: dict[str, bytes] = {}
-        self.dls = _LRU(24)      # (sid, idx) -> DisplayList
-        self.baked = _LRU(8)     # (sid, idx, key) -> (doc, DisplayList)
+        self.dls = _LRU(6 if ECONOMY else 24)      # (sid, idx) -> DisplayList
+        self.baked = _LRU(2 if ECONOMY else 8)     # (sid, idx, key) -> (doc, DisplayList)
         try:
             fitz.TOOLS.set_aa_level(8)
         except Exception:
@@ -132,9 +133,18 @@ class Worker:
             m = self._matrix(page, extra, 1.)
             box = clip * m
             scale = min(12., 2000 / box.width, 240 / box.height)
-            pix = dl.get_pixmap(matrix=self._matrix(page, extra, scale), clip=clip, alpha=False)
+            from ..core.scan_patch import encode, prepare
+            # Правую часть анализируем только для проверки свободного места.
+            edge = (page.rect * m).x1
+            right = min(edge, box.x1 + min(box.width*1.5, 2000/scale))
+            full = fitz.Rect(box.x0, box.y0, right, box.y1) * ~m
+            pix = dl.get_pixmap(matrix=self._matrix(page, extra, scale), clip=full, alpha=False)
             image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            return ("scan", rid, analyze(image), pix.tobytes("png"))
+            width = min(pix.width, (box * fitz.Matrix(scale, scale)).irect.width)
+            info = analyze(image.crop((0, 0, width, pix.height)))
+            prepare(image, width, info)
+            info["limit"] = min(info["limit"], max(1., (right-box.x0)/box.width))
+            return ("scan", rid, info, encode(info["original"]))
         if kind == "lines":
             _, rid, sid, idx = msg[:4]
             objs = msg[4] if len(msg) > 4 else None

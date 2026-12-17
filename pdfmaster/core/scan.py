@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import numpy as np
 import pymupdf as fitz
-from PIL import Image, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import fonts
 
@@ -38,28 +38,79 @@ def recognize(image: Image.Image) -> str:
         return " ".join(doc[0].get_text().split())
 
 
-def analyze(image: Image.Image) -> dict:
-    rgb = np.asarray(image.convert("RGB"))
+def _rules(dark):
+    """Длинные штрихи сетки у границ строки не относятся к буквам."""
+    h, w = dark.shape
+    x, y = np.arange(w), np.arange(h)
+    rows = (dark.mean(axis=1) > .67) & ((y < h*.32) | (y > h*.62)) & (w > h)
+    cols = (dark.mean(axis=0) > .83) & ((x < w*.08) | (x > w*.92)) & (w > h)
+    return rows, cols
+
+
+def _ink(image):
     lum = np.asarray(image.convert("L"))
     paper = np.percentile(lum, 80)
-    paper_rgb = np.median(rgb[lum >= paper], axis=0)
-    # Отсекаем шум бумаги, учитываем поля внутри рамки.
-    dark = lum < paper - max(28, (paper - np.percentile(lum, 2)) * .34)
+    contrast = max(55., paper - np.percentile(lum, 1))
+    dark = lum < paper - max(28., contrast * .45)
+    return lum, paper, contrast, dark
+
+
+def analyze(image: Image.Image) -> dict:
+    rgb = np.asarray(image.convert("RGB"))
+    lum, paper, contrast, dark = _ink(image)
+    rows, cols = _rules(dark)
+    h, w = dark.shape
+    # Иногда в рамку попадает подпись под линией. Не включаем её в OCR.
+    lo, hi = 0, h
+    for y in np.flatnonzero(rows):
+        if y < h / 2:
+            lo = max(lo, int(y)+1)
+        else:
+            hi = min(hi, int(y))
+    # Граница линейки бывает размытой. Отделяем её по просвету под строкой.
+    margin = max(2, round(.055*h))
+    if hi < h or dark[-1].mean() > .06:
+        start = max(lo, hi-margin)
+        profile = dark[start:hi].mean(axis=1)
+        if profile.size and profile.min() < .03:
+            # При сжатии просвет может содержать отдельные тёмные пиксели.
+            hi = start + int(profile.argmin()) + 1
+    dark[:lo] = dark[hi:] = False
+    dark[:, cols] = False
     ys, xs = np.nonzero(dark)
-    ink = [0.03, 0.1, 0.97, 0.9]
+    ink = [.03, .1, .97, .9]
+    style, text = {}, ""
     if len(xs) >= 5:
-        w, h = image.size
-        ink = [float(xs.min() / w), float(ys.min() / h),
-               float((xs.max() + 1) / w), float((ys.max() + 1) / h)]
-    try:
-        text = recognize(image) if len(xs) else ""
-    except Exception:
-        text = ""  # Можно ввести замену вручную даже без работающего OCR.
-    try:
-        style = suggest_style(image, text)
-    except (ValueError, OSError):
-        style = {}
-    return {"ink": ink, "style": style, "tones": paper_tones(rgb, dark), "paper": "#%02x%02x%02x" % tuple(map(int, paper_rgb)), "recognized": text}
+        ink = [float(xs.min()/w), float(ys.min()/h),
+               float((xs.max()+1)/w), float((ys.max()+1)/h)]
+        crop = image.crop((0, lo, w, hi))
+        if cols.any():
+            mask = Image.fromarray(np.broadcast_to(cols, (hi-lo, w)))
+            crop.paste((int(paper),)*3, mask=mask)
+        try:
+            # Вблизи линейки JPEG-ореолы иногда распознаются как пунктуация.
+            # Бинаризация нужна только для OCR, форму букв измеряем на оригинале.
+            if hi < h or lo:
+                text = recognize(Image.fromarray((~dark[lo:hi]).astype("uint8")*255))
+            if not text:
+                text = recognize(crop)
+        except Exception:
+            pass  # Ручной ввод доступен без OCR.
+        try:
+            style = suggest_style(crop, text)
+        except (ValueError, OSError):
+            pass
+        # Оценка ширины перехода от чернил к бумаге по краям штрихов.
+        edge = np.abs(np.diff(lum[lo:hi].astype(np.int16), axis=1))
+        grad = edge[edge > contrast*.045]
+        if grad.size:
+            style["soft"] = float(np.clip(.4*contrast/np.percentile(grad, 96), .45, h*.045))
+        color = np.percentile(rgb[dark], 3, axis=0)
+        style["color"] = "#%02x%02x%02x" % tuple(map(int, color))
+    paper_rgb = np.median(rgb[lum >= paper], axis=0)
+    return dict(ink=ink, style=style, recognized=text, bounds=[lo/h, hi/h],
+                paper="#%02x%02x%02x" % tuple(map(int, paper_rgb)),
+                tones=paper_tones(rgb, dark))
 
 
 @lru_cache(maxsize=12)
@@ -117,50 +168,57 @@ def preview(obj, width=940, height=180):
         return page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False).tobytes("png")
 
 
+@lru_cache(maxsize=24)
+def _face(path):
+    return ImageFont.truetype(path, 84, layout_engine=ImageFont.Layout.BASIC)
+
+
 def suggest_style(image, text):
-    """Сравниваем начертание распознанной строки с доступными гарнитурами."""
-    from PIL import ImageDraw
+    """Сравним силуэты и пропорции строки для четырёх семейств и начертаний."""
     if not text or len(text) > 80:
         return {}
-    img = ImageOps.autocontrast(image.convert("L"), cutoff=1)
-    roi = ImageOps.invert(img).point(lambda n: 255 if n > 125 else 0).getbbox()
-    if not roi:
+    lum, paper, contrast, dark = _ink(image)
+    bounds = Image.fromarray(dark).getbbox()
+    if not bounds:
         return {}
-    img = img.crop(roi)
-    w, h = img.size
+    x0, y0, x1, y1 = bounds
+    w, h = x1-x0, y1-y0
     if h < 6:
         return {}
-    sample = np.asarray(img.resize((256, 52)), dtype=float)/255.
+    alpha = np.clip((paper-lum[y0:y1, x0:x1])/contrast, 0, 1)
+    sample = np.asarray(Image.fromarray(alpha.astype("float32")).resize((256, 52)))
     scores = []
     for family in ("serif", "sans", "ptserif", "ptsans"):
         for bold in (False, True):
-            path = fonts.family_file(family, bold)
-            face = ImageFont.truetype(path, 84, layout_engine=ImageFont.Layout.BASIC)
-            x, y, right, bottom = face.getbbox(text, anchor="ls")
-            if right <= x or bottom <= y:
-                continue
-            test = Image.new("L", (right-x, bottom-y), "white")
-            ImageDraw.Draw(test).text((-x, -y), text, font=face, anchor="ls", fill=0)
-            bounds = ImageOps.invert(test).getbbox()
-            if not bounds:
-                continue
-            test = test.crop(bounds)
-            ratio = test.width * h / (test.height * w)
-            values = np.asarray(test.resize((256, 52)), dtype=float)/255.
-            score = (np.mean(np.abs(sample-values)) + .35*abs(math.log(ratio)) +
-                     .55*abs(np.mean(sample)-np.mean(values)))
-            scores.append((score, family, bold, -y/(bottom-y)))
+            for italic in (False, True):
+                face = _face(fonts.family_file(family, bold, italic))
+                x, y, right, bottom = face.getbbox(text, anchor="ls")
+                if right <= x or bottom <= y:
+                    continue
+                test = Image.new("L", (right-x, bottom-y))
+                ImageDraw.Draw(test).text((-x, -y), text, font=face, anchor="ls", fill=255)
+                roi = test.getbbox()
+                if not roi:
+                    continue
+                test = test.crop(roi)
+                ratio = test.width * h / (test.height * w)
+                values = np.asarray(test.resize(sample.shape[::-1]), dtype=np.float32)/255
+                score = (np.mean(np.abs(sample-values)) + .3*abs(math.log(ratio)) +
+                         .45*abs(np.mean(sample)-np.mean(values)))
+                scores.append((score, family, bold, italic, (-y-roi[1])/test.height,
+                               84/test.height, 1/ratio))
     if not scores:
         return {}
-    _, family, bold, baseline = min(scores)
-    return dict(family=family, bold=bold, baseline=baseline)
+    _, family, bold, italic, baseline, em, stretch = min(scores)
+    return dict(family=family, bold=bold, italic=italic, baseline=baseline, em=em,
+                stretch=max(.89, min(1.11, stretch)))
 
 
 def paper_tones(rgb, dark):
     # Локальная яркость в девяти участках учитывает неравномерный свет на фото.
     h, w = dark.shape
     result = []
-    fallback = np.median(rgb[~dark], axis=0)
+    fallback = np.median(rgb[~dark], axis=0) if not dark.all() else np.full(3, 255)
     for j in range(3):
         for i in range(3):
             idx = np.s_[j*h//3:(j+1)*h//3, i*w//3:(i+1)*w//3]

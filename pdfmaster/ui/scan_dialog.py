@@ -1,12 +1,13 @@
 """Замена одной строки скана с проверкой распознавания и предпросмотром."""
 from __future__ import annotations
 
+import pymupdf as fitz
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
                                QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout)
 
-from ..core import scan
+from ..core import scan_patch
 
 
 class ScanDialog(QDialog):
@@ -16,6 +17,9 @@ class ScanDialog(QDialog):
         self.setMinimumWidth(530)
         self.existing = existing
         self.obj = dict(existing or {"t": "scan", "rect": list(rect), "angle": tab.model.upright_angle(page.ref)})
+        self.tab = tab
+        self.selection = self.obj.get("selection", list(rect))
+        self.others = [o for o in tab.model.page_objs(page.pid) if o is not existing]
         self.info = None
         self.recognized = ""
         layout = QVBoxLayout(self)
@@ -51,13 +55,16 @@ class ScanDialog(QDialog):
         self.family.setAccessibleName("Шрифт")
         self.bold = QCheckBox("Жирный")
         self.bold.setChecked(self.obj.get("bold", False))
+        self.italic = QCheckBox("Курсив")
+        self.italic.setChecked(self.obj.get("italic", False))
         self.percent = QSpinBox()
         self.percent.setRange(40, 160)
         self.percent.setSuffix(" %")
         self.percent.setValue(self.obj.get("percent", 100))
-        self.percent.setToolTip("Высота относительно исходных букв. Текст останется внутри рамки.")
+        self.percent.setToolTip("Высота относительно исходных букв. Если справа свободно, строка может стать шире.")
         row.addWidget(self.family, 1)
         row.addWidget(self.bold)
+        row.addWidget(self.italic)
         row.addSpacing(8)
         row.addWidget(QLabel("Размер"))
         row.addWidget(self.percent)
@@ -68,6 +75,14 @@ class ScanDialog(QDialog):
         self.white = QCheckBox("Белый фон")
         self.white.setChecked(self.obj.get("plain", False))
         self.white.setToolTip("По умолчанию цвет берётся из выделенной области.")
+        self.soft = QCheckBox("Мягкие края")
+        self.soft.setChecked(bool(self.obj.get("soft", True)))
+        self.soft.setToolTip("Сглаживание по образцу букв на скане")
+        self.expand = QCheckBox("Расширять")
+        self.expand.setToolTip("Использовать свободное место справа от выделения")
+        self.expand.setChecked(self.obj.get("expand", True))
+        row.addWidget(self.expand)
+        row.addWidget(self.soft)
         row.addWidget(self.center)
         row.addWidget(self.white)
         row.addStretch()
@@ -76,10 +91,10 @@ class ScanDialog(QDialog):
         after.setProperty("role", "title")
         layout.addWidget(after)
         layout.addWidget(self.result)
-        hint = QLabel("Всё внутри рамки будет заменено. Проверьте цифры и соседние знаки. "
-                      "Сохраните исправления в копии.")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setMinimumHeight(36)
+        layout.addWidget(self.hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
         buttons.button(QDialogButtonBox.Cancel).setAutoDefault(False)
@@ -100,16 +115,17 @@ class ScanDialog(QDialog):
         self.edit.textChanged.connect(self._schedule)
         self.family.currentIndexChanged.connect(self._schedule)
         self.percent.valueChanged.connect(self._schedule)
-        for option in (self.bold, self.white, self.center):
+        for option in (self.bold, self.white, self.center, self.italic, self.expand, self.soft):
             option.toggled.connect(self._schedule)
         self.family.setEnabled(False)
         self.bold.setEnabled(False)
+        self.italic.setEnabled(False)
         self.edit.setFocus()
         self.edit.selectAll()
         key = ("scan", id(self))
         self.finished.connect(lambda *_: tab.service.cancel(key))
         sid = page.ref["src"]
-        tab.service.submit("scan", (sid, page.ref["idx"], self.obj["angle"], list(rect)), sids=[sid],
+        tab.service.submit("scan", (sid, page.ref["idx"], self.obj["angle"], self.selection), sids=[sid],
                            priority=-60, callback=self._loaded, errback=self._failed, key=key)
 
     @staticmethod
@@ -127,11 +143,31 @@ class ScanDialog(QDialog):
         self.recognized = self.info["recognized"]
         if not self.existing:
             style = self.info.get("style", {})
-            if style:
+            if "family" in style:
                 self.family.setCurrentIndex(self.family.findData(style["family"]))
                 self.bold.setChecked(style["bold"])
-                self.obj["baseline"] = style["baseline"]
-        self.obj["tones"] = self.info.get("tones")
+                self.italic.setChecked(style["italic"])
+        # Не расширяем поле поверх другой правки на ещё не сохранённом листе.
+        m = fitz.Matrix(1, 1).prerotate(-self.obj["angle"])
+        box = fitz.Rect(self.selection) * m
+        for other in self.others:
+            if other["t"] == "image":
+                from ..core.bake import image_rect
+                r = image_rect(other)[0] * m
+            elif other["t"] == "text":
+                from ..core.bake import text_obj_layout
+                _, width, height = text_obj_layout(other)
+                origin = fitz.Point(other['x'], other['y']) * m
+                rotation = fitz.Matrix(1, 1).prerotate(other.get('angle', 0) - self.obj["angle"])
+                r = fitz.Rect(0, 0, width, height) * rotation
+                r += (origin.x, origin.y, origin.x, origin.y)
+            elif "rect" in other:
+                r = fitz.Rect(other["rect"]) * m
+            else:
+                continue
+            if r.y0 < box.y1 and box.y0 < r.y1 and r.x1 > box.x1:
+                self.info["limit"] = min(self.info["limit"], max(1., (r.x0-box.x0)/box.width))
+        self.italic.setEnabled(True)
         self.family.setEnabled(True)
         self.bold.setEnabled(True)
         if self.recognized and not self.existing and not self.edit.isModified():
@@ -159,23 +195,46 @@ class ScanDialog(QDialog):
         if self.info is None:
             return
         text = self.edit.text().strip()
-        self.obj.update(text=text, ink=self.info["ink"], family=self.family.currentData(),
+        style = self.info["style"]
+        self.obj.update(text=text, selection=self.selection, ink=self.info["ink"],
+                        fit=style, bounds=self.info["bounds"], color=style.get("color", "#101010"),
+                        italic=self.italic.isChecked(), expand=self.expand.isChecked(),
+                        limit=self.info["limit"] if self.expand.isChecked() else 1.,
+                        soft=self.info["soft"] if self.soft.isChecked() else 0.,
+                        family=self.family.currentData(),
                         percent=self.percent.value(), bold=self.bold.isChecked(),
                         align="center" if self.center.isChecked() else "left", plain=self.white.isChecked(),
                         background="#ffffff" if self.white.isChecked() else self.info["paper"])
         try:
             if text:
-                self._show(self.result, scan.preview(self.obj))
+                self.patch, rect, ratio = scan_patch.render(self.obj, self.info)
+                self.obj["rect"] = rect
+                before, after = scan_patch.compare(self.patch, self.info)
+                self._show(self.original, before)
+                self._show(self.result, after)
+                if ratio < .97:
+                    self.hint.setText(f"Текст уменьшен до {ratio:.0%} выбранного размера. "
+                                      "Проверьте границы поля или сократите строку.")
+                elif self.patch.width > self.info["original"].width:
+                    self.hint.setText("Строка продолжена вправо. Проверьте соседние поля перед сохранением копии.")
+                else:
+                    self.hint.setText("Проверьте текст и линии бланка. Сохраните изменения в копии.")
             else:
+                self.hint.clear()
                 self.result.setText("Здесь появится исправленный фрагмент")
         except Exception as exc:
             self.result.setText("Не удалось показать замену. Проверьте символы.")
-            self.result.setToolTip(str(exc))
+            self.hint.setText(str(exc))
             self.apply.setEnabled(False)
             return
         self.apply.setEnabled(bool(text) and self.obj != self.existing)
 
     def accept(self):
-        self._refresh()
+        if self.timer.isActive():
+            self._refresh()
         if self.apply.isEnabled():
+            png = scan_patch.encode(self.patch)
+            aid = self.tab.model.add_asset(png)
+            self.tab.service.add_asset(aid, png)
+            self.obj["asset"] = aid
             super().accept()

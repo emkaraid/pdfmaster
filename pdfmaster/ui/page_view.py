@@ -21,11 +21,12 @@ from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsObject, QGr
 from ..core import bake as B
 from ..core import fonts as F
 from ..core.textlines import join_para_text, line_key, paragraph_of
+from ..render.budget import ECONOMY
 from . import qtfonts
 
 GAP = 18.0          # промежуток между листами, пт
 MARGIN = 24.0
-MAX_BASE_PIX = 14e6  # больше — дорисовываем видимую часть отдельной плиткой
+MAX_BASE_PIX = 4e6 if ECONOMY else 14e6  # больше — дорисовываем видимую часть отдельной плиткой
 SEL = QColor(47, 111, 214)
 HOVER = QColor(47, 111, 214, 46)
 
@@ -840,19 +841,21 @@ class PageView(QGraphicsView):
             if pid in keep:
                 continue
             it = self.items_by_pid[pid]
-            if it.base is None or it.base_scale <= 0.35:
+            if it.base is None or abs(it.y() + it.h / 2 - vc.center().y()) <= far:
                 continue
-            if abs((it.y() + it.h / 2) - vc.center().y()) > far:
-                k = 0.3 / it.base_scale
+            it.tile = None
+            # У больших сканов даже 30% масштаба могут занимать несколько МБ на лист.
+            target = min(.3, math.sqrt((80000 if ECONOMY else 240000) / max(1., it.w*it.h)))
+            if it.base_scale > target*1.1:
+                k = target / it.base_scale
                 it.base = it.base.scaled(max(1, int(it.base.width() * k)), max(1, int(it.base.height() * k)),
                                          Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-                it.base_scale = 0.3
-                it.tile = None
+                it.base_scale = target
 
     def _submit(self, it: PageItem, key, ref, objs, skip, scale, clip, prio, jobkey) -> None:
         aids = []
         for o in objs:
-            if o.get("t") == "image":
+            if "asset" in o:
                 aids.append(o["asset"])
         tab = self.tab
 

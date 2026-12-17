@@ -111,7 +111,7 @@ class Draft:
             state["name"] = m.name
             state["sources"] = {k: m.sources[k].name for k in sorted(used)}
             state["assets"] = sorted({o["asset"] for objects in state["objs"].values()
-                                      for o in objects if o["t"] == "image"})
+                                      for o in objects if "asset" in o})
             for key in [*state["sources"], *state["assets"]]:
                 path = directory / key
                 if not path.exists():
