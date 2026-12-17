@@ -27,23 +27,65 @@ def recognize(image: Image.Image, height=48, language="rus+eng") -> str:
         return " ".join(doc[0].get_text().split())
 
 
+def _trailing_dot(crop):
+    """Есть ли справа отдельный маленький штрих у основания последнего знака?"""
+    ink = np.asarray(crop) < 140
+    spans = np.flatnonzero(ink.any(axis=0))
+    gaps = np.flatnonzero(np.diff(spans) > 1)
+    if not gaps.size:
+        return False
+    last = spans[gaps[-1]+1]
+    ys = np.flatnonzero(ink[:, last:].any(axis=1))
+    return (spans[-1]-last < .4*crop.height and ys.size > 0 and
+            ys[0] > .5*crop.height and ys[-1]-ys[0] < .38*crop.height)
+
+
+def _slant(alpha):
+    h, w = alpha.shape
+    # Наклон штрихов по сдвигу двух горизонтальных полос. На длинной
+    # строке ошибка OCR сдвигает буквы, но не меняет наклон оригинала.
+    slant = None
+    if w >= h*3 and h >= 16:
+        step = round(h*.25)
+        upper = alpha[round(h*.2):round(h*.7)]
+        lower = alpha[round(h*.2)+step:round(h*.7)+step]
+        shifts = range(-round(step*.4), round(step*.4)+1)
+        shift = min(shifts, key=lambda dx: np.mean((upper-np.roll(lower, dx, axis=1))**2))
+        if abs(shift) <= .34*step:
+            slant = shift >= .12*step
+    return slant
+
+
 def _read(crop, ruled):
     """Не более трёх проходов, без словаря фамилий и подмены похожих символов."""
     wide = crop.width > 25*crop.height
     tries = [(48, "rus+eng"), (38, "rus"), (60, "rus+eng")]
+    italic = ruled and not wide and _slant(np.asarray(crop, dtype=np.float32))
     if ruled:
-        tries = [(42, "rus"), (70, "rus"), (48, "rus+eng")]
+        tries = [(42, "rus"), (70, "rus"), (42 if italic else 48, "rus+eng")]
         if wide:
             tries = [(42, "rus"), (38, "rus+eng")]
     candidates = []
-    for height, lang in tries:
+    for i, (height, lang) in enumerate(tries):
+        sample = crop
+        if italic and i == 2:
+            # В третьем проходе выпрямляем курсив только на копии для OCR.
+            sample = crop.transform(crop.size, Image.Transform.AFFINE,
+                                    (1, -.18, .09*crop.height, 0, 1, 0),
+                                    resample=Image.Resampling.BILINEAR, fillcolor=255)
         try:
-            value = recognize(crop, height, lang)
+            value = recognize(sample, height, lang)
         except Exception:
             continue
         if not any(c.isalnum() for c in value):
             continue
+        # Движок иногда дорисовывает точку к числу без правого поля.
+        # Проверяем сам скан. Десятичные разделители внутри числа не трогаем.
+        if re.fullmatch(r"[0-9]+[.]", value) and not _trailing_dot(crop):
+            value = value[:-1]
         if value in candidates:
+            if italic and len(value) > 4:
+                continue
             break
         candidates.append(value)
         if not ruled:
@@ -293,17 +335,7 @@ def suggest_style(image, text, ruled=False):
         return {}
     alpha = np.clip((paper-lum[y0:y1, x0:x1])/contrast, 0, 1)
     sample = np.asarray(Image.fromarray(alpha.astype("float32")).resize((256, 52)))
-    # Наклон штрихов по сдвигу двух горизонтальных полос. На длинной
-    # строке ошибка OCR сдвигает буквы, но не меняет наклон оригинала.
-    slant = None
-    if w >= h*3 and h >= 16:
-        step = round(h*.25)
-        upper = alpha[round(h*.2):round(h*.7)]
-        lower = alpha[round(h*.2)+step:round(h*.7)+step]
-        shifts = range(-round(step*.4), round(step*.4)+1)
-        shift = min(shifts, key=lambda dx: np.mean((upper-np.roll(lower, dx, axis=1))**2))
-        if abs(shift) <= .34*step:
-            slant = shift >= .12*step
+    slant = _slant(alpha)
     scores = []
     for family in ("serif", "sans", "ptserif", "ptsans"):
         for bold in (False, True):

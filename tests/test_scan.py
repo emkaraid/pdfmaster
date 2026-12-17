@@ -236,3 +236,11 @@ def test_failed_second_pass_preserves_first_reading(monkeypatch):
     values = iter(["Пример"])
     monkeypatch.setattr(scan, "recognize", lambda *_: next(values))
     assert scan._read(Image.new("L", (180, 40)), ruled=True) == (["Пример"], "")
+
+
+def test_numeric_trailing_dot_requires_ink(monkeypatch):
+    monkeypatch.setattr(scan, "recognize", lambda *_: "12345.")
+    for suffix in ("", "."):
+        img = sample("12345"+suffix).crop((0, 0, 240, 150)).convert("L")
+        crop = img.crop(Image.fromarray(scan._ink(img)[3]).getbbox())
+        assert scan._read(crop, False)[0] == ["12345"+suffix]

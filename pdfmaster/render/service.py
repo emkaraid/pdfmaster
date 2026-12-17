@@ -12,6 +12,7 @@ import itertools
 import multiprocessing as mp
 import os
 import threading
+from multiprocessing.connection import wait
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
@@ -41,8 +42,14 @@ class _Proc:
     def _reader(self, on_result):
         while True:
             try:
+                # В Windows при сбое во время spawn второй конец Pipe
+                # может ещё оставаться открытым. Ждём и дескриптор процесса.
+                ready = wait([self.conn, self.proc.sentinel])
+                if self.conn not in ready:
+                    on_result(self.idx, ("dead", -1))
+                    return
                 res = self.conn.recv()
-            except (EOFError, OSError):
+            except (EOFError, OSError, ValueError):
                 on_result(self.idx, ("dead", -1))
                 return
             on_result(self.idx, res)
