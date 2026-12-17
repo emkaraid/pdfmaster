@@ -236,6 +236,35 @@ def _ink(image):
     return lum, paper, contrast, dark
 
 
+def _ruled_metrics(style, dark, y0, y1, hi, rule):
+    """Отделяем основное тело букв от точек, засечек и нижних выносных элементов."""
+    height = y1-y0
+    if (not rule or height < 12 or hi-y1 > .09*height or
+            style.get("baseline", 0) < .9 or dark.shape[1] < height*2):
+        return
+    density = dark[y0:y1].mean(axis=1)
+    peak = density.max()
+    if peak < .14:
+        return
+    body = np.flatnonzero(density >= peak*.48)
+    if not body.size or body[-1] < .8*height:
+        return
+    # Просвет перед линией обычно уже спуска буквы «р». Меряем
+    # базовую линию по большинству букв, без этого спуска.
+    base = int(body[-1])+1
+    caps = np.flatnonzero(density >= peak*.12)
+    visible = base-int(caps[0])
+    if visible < .72*height:
+        return
+    factor = float(np.clip(visible/(height*style["baseline"]), .89, 1.))
+    style["baseline"] = base/height
+    style["em"] *= factor
+    style["stretch"] = min(1.13, style["stretch"]/factor)
+    # Спуск может пересечь только сам штрих. Область стирания, место
+    # для переноса и подпись под линейкой остаются прежними.
+    style["rule_bottom"] = min(rule[1], (y1+.23*height)/len(dark))
+
+
 def analyze(image: Image.Image, below: Image.Image | None = None) -> dict:
     rgb = np.asarray(image.convert("RGB"))
     lum, paper, contrast, dark = _ink(image)
@@ -256,6 +285,7 @@ def analyze(image: Image.Image, below: Image.Image | None = None) -> dict:
         dark = lum < paper - max(28., contrast*.45)
         dark[:, cols] = False
     lo, hi = _line_window(dark, bands)
+    rule = next(((a/h, b/h) for a, b in bands if hi <= a <= hi+.08*h), None)
     dark[:lo] = dark[hi:] = False
     ys, xs = np.nonzero(dark)
     ink = [.03, .1, .97, .9]
@@ -304,6 +334,7 @@ def analyze(image: Image.Image, below: Image.Image | None = None) -> dict:
                 alternatives.append(latin)
             if latin:
                 options = code_options(text, latin)
+        _ruled_metrics(style, dark[:, x0:x1], y0, y1, hi, rule)
         edge = np.abs(np.diff(trimmed.astype(np.int16), axis=1))
         grad = edge[edge > contrast*.045]
         if grad.size:
@@ -312,7 +343,6 @@ def analyze(image: Image.Image, below: Image.Image | None = None) -> dict:
         style["color"] = "#%02x%02x%02x" % tuple(map(int, color))
     original = np.asarray(image.convert("L"))
     paper_rgb = np.median(rgb[original >= paper], axis=0)
-    rule = next(((a/h, b/h) for a, b in bands if hi <= a <= hi+.08*h), None)
     return dict(ink=ink, style=style, recognized=text, bounds=[lo/h, hi/h], slope=dy/h,
                 rule=rule, code_options=options,
                 uncertain=uncertain, alternatives=alternatives, paper="#%02x%02x%02x" % tuple(map(int, paper_rgb)),
@@ -394,6 +424,7 @@ def suggest_style(image, text, ruled=False):
     alpha = np.clip((paper-lum[y0:y1, x0:x1])/contrast, 0, 1)
     # У размытой строки ореолы вокруг штрихов завышают оценку жирности.
     # Сравниваем с таким же мягким образцом. У чёткого текста поправка нулевая.
+    density = float(alpha.mean())
     haze = float(np.clip((np.mean((alpha > .1) & (alpha < .9)) - .18) / .4, 0, 1))
     if haze:
         alpha = np.maximum(0, alpha - .09*haze)
@@ -430,12 +461,16 @@ def suggest_style(image, text, ruled=False):
                     if slant is not None and slant != italic:
                         score += .09
                     scores.append((score, family, bold, italic, baseline/height,
-                                   84/height, 1/ratio))
+                                   84/height, 1/ratio, float(values.mean())))
     if not scores:
         return {}
-    error, family, bold, italic, baseline, em, stretch = min(scores)
-    return dict(_error=float(error), family=family, bold=bold, italic=italic, baseline=baseline, em=em,
-                stretch=max(.89, min(1.11, stretch)))
+    error, family, bold, italic, baseline, em, stretch, coverage = min(scores)
+    result = dict(_error=float(error), family=family, bold=bold, italic=italic, baseline=baseline, em=em,
+                  stretch=max(.89, min(1.11, stretch)))
+    if haze and coverage > .05 and density > coverage and error < .3:
+        # Отдельная поправка для полутонов. Сплошные штрихи не темнеют.
+        result["ink_gain"] = min(.9, 2*haze*(density/coverage-1))
+    return result
 
 
 def paper_tones(rgb, dark):

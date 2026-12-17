@@ -356,3 +356,73 @@ def test_wrap_scan_roundtrip(tmp_path, angle):
         assert " ".join(page.get_text(clip=r).split()) == obj["text"]
         for word in obj["text"].split():
             assert len(page.search_for(word)) == 1
+
+
+def test_ruled_metrics_require_text_close_to_line():
+    import numpy as np
+    # Основная часть букв кончается на y=76, вынос тянется до y=80.
+    dark = np.zeros((120, 400), dtype=bool)
+    dark[22:76, ::2] = True
+    dark[76:80, 20:24] = True
+    original = dict(baseline=.97, em=1.4, stretch=.94)
+    info = original.copy()
+    scan._ruled_metrics(info, dark, 20, 80, 80, (.68, .74))
+    assert info["rule_bottom"] == .74
+    assert info["baseline"] == pytest.approx(56/60)
+    assert info["em"] < original["em"]
+    assert info["em"]*info["stretch"] == pytest.approx(original["em"]*original["stretch"])
+    for hi, rule in [(80, None), (93, (.79, .84))]:
+        info = original.copy()
+        scan._ruled_metrics(info, dark, 20, 80, hi, rule)
+        assert info == original
+
+
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+@pytest.mark.parametrize("slope", [-.04, 0, .04])
+def test_descender_on_rule_does_not_lift_text_or_clear_the_rule(angle, slope):
+    from pdfmaster.core import scan_patch
+    import numpy as np
+    w, h = 480, 120
+    selection = [0, 0, w, h] if angle % 180 == 0 else [0, 0, h, w]
+    field = np.full((h, w, 3), 191, dtype=np.uint8)
+    y = np.arange(h)[:, None] - scan._offsets(w, slope*h)
+    field[(y >= 80) & (y < 87)] = 110
+    field[(y == 83)] = 7
+    field[(y >= 90) & (y < 103)] = 42
+    paper = Image.fromarray(field)
+    fit = dict(em=1.36, stretch=1., baseline=.96, rule_bottom=87/h)
+    obj = dict(angle=angle, selection=selection, ink=[.08, .20, .84, 80/h], fit=fit,
+               bounds=[0,80/h], slope=slope, limit=1., align="left", text="Тест",
+               percent=100, soft=.012, family="ptserif", italic=True, color="#202020", plain=False)
+    base = scan_patch._runs(obj)[0][0].origin
+    obj["text"] = "Тестр"
+    assert scan_patch._runs(obj)[0][0].origin == pytest.approx(base, abs=.01)
+    result, _, _ = scan_patch.render(obj, dict(clean=paper, context=paper))
+    result = np.asarray(result)
+    assert np.array_equal(result[y >= 87], field[y >= 87])
+    assert np.all(result[y >= 80] <= field[y >= 80])
+    assert np.any(result[y >= 80] < field[y >= 80])
+    # Для сохранённых черновиков без метрик линейки оставляем прежнюю посадку.
+    del fit["rule_bottom"]
+    assert scan_patch._runs(obj)[0][0].origin != pytest.approx(base, abs=.01)
+    old, _, _ = scan_patch.render(obj, dict(clean=paper, context=paper))
+    assert np.array_equal(np.asarray(old)[y >= 80], field[y >= 80])
+
+
+def test_scan_tone_correction_only_for_matching_style():
+    from pdfmaster.core import scan_patch
+    import numpy as np
+    paper = Image.new("RGB", (410, 110), "#bababa")
+    fit = dict(family="ptserif", bold=False, italic=True, em=1.25, baseline=.85, ink_gain=.6)
+    obj = dict(angle=0, selection=[0,0,410,110], ink=[.08,.12,.8,.82], fit=fit,
+               bounds=[0,1], slope=0., limit=1., align="left", text="Образец",
+               percent=100, soft=.015, color="#181818", plain=False,
+               family="ptserif", bold=False, italic=True)
+
+    def pixels(gain, **opts):
+        config = dict(obj, **opts, fit=dict(fit, ink_gain=gain))
+        return np.asarray(scan_patch.render(config, dict(clean=paper,context=paper))[0])
+
+    assert pixels(.6).mean() < pixels(0.).mean()
+    assert np.array_equal(pixels(.6, bold=True), pixels(0., bold=True))
+    assert np.array_equal(pixels(.6, soft=0.), pixels(0., soft=0.))

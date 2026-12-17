@@ -238,7 +238,10 @@ def _runs(obj):
     if style.size <= 0:
         raise ValueError("Обведите строку с небольшим запасом.")
     baseline = h*(b+(d-b)*fit.get('baseline', .8))
-    base = max(lo+asc*style.size, min(hi-desc*style.size-step, baseline-step))
+    # У самой линейки вынос буквы может перекрывать штрих. Ограничиваем
+    # его маской при отрисовке вместо сдвига всей строки вверх.
+    last_base = hi if fit.get("rule_bottom", 0) > obj["bounds"][1] else hi-desc*style.size
+    base = max(lo+asc*style.size, min(last_base, baseline)-step)
     slope = obj.get("slope", 0.)*h/w
     angle = math.radians(obj['angle']) + math.atan(slope)
     runs, used = [], w
@@ -278,14 +281,29 @@ def render(obj, info, details=None):
         mask = Image.frombytes('L', (pix.width, pix.height), pix.samples[3::4]).crop((0, 0, width, h))
     if obj['soft']:
         mask = mask.filter(ImageFilter.GaussianBlur(min(6., h*obj['soft']*min(1., ratio))))
+        fit = obj["fit"]
+        gain = fit.get("ink_gain", 0.)
+        if gain and all(obj.get(key) == fit.get(key) for key in ("family", "bold", "italic")):
+            mask = mask.point([round(i + gain*i*(1-i/255)) for i in range(256)])
     # Единое RGB-изображение исключает тёмный стык на границе маски в PDF.
     patch = info['context'].crop((0, 0, width, h))
     patch.paste(source, (0, 0))
     band = _band(h, width, obj["bounds"], obj.get("slope", 0.), source.width)
     if obj['plain']:
         patch.paste('white', (0, 0, source.width, h), Image.fromarray(band[:, :source.width]))
-    mask = Image.fromarray(np.where(band, np.asarray(mask), 0))
-    patch.paste(obj['color'], (0, 0, width, h), mask)
+    alpha = np.asarray(mask)
+    patch.paste(obj['color'], (0, 0, width, h), Image.fromarray(np.where(band, alpha, 0)))
+    end = obj["fit"].get("rule_bottom", 0)
+    if end > obj["bounds"][1]:
+        # На пересечении с формой новый штрих не высветляет старый.
+        rule = _band(h, width, (obj["bounds"][1], end), obj.get("slope", 0.), source.width)
+        y, x = np.nonzero(rule & (alpha > 0))
+        if len(y):
+            pixels = np.array(patch)
+            color = Image.new("RGB", (1, 1), obj["color"]).getpixel((0, 0))
+            tone = pixels[y, x].astype(np.float32)
+            pixels[y, x] = np.round(tone + np.minimum(0, color-tone)*(alpha[y, x, None]/255))
+            patch = Image.fromarray(pixels)
     return patch, rect, ratio
 
 
