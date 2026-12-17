@@ -59,7 +59,9 @@ def pair(a, b, index, highlight):
                     if len(changes) >= 50:
                         break
             note = "\n".join(changes) or "Текст изменился за пределами первых 12 000 слов."
-        if highlight:
+        if highlight and abs(left.width/left.height - right.width/right.height) > .01:
+            note = "Формат или ориентация листов различаются. Сравните их рядом." + ("\n" + note if note else "")
+        elif highlight:
             m = mask(left, right.resize(left.size))
             for im in images:
                 im.paste(Image.blend(im, Image.new("RGB", im.size, "#ff3825"), .52),

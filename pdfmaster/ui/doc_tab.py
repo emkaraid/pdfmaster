@@ -6,7 +6,7 @@ import os
 from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QMessageBox, QProgressDialog, QSplitter, QToolButton, QVBoxLayout,
+                               QMessageBox, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
 from ..core import images, ops
@@ -1022,19 +1022,13 @@ class DocTab(QWidget):
         progress = "Сжимаю сканы в JPEG 2000…" if scans else "Сохраняю…"
         if opts.get("sheets"):
             progress = "Обрабатываю сканы…"
-        prog = QProgressDialog(progress, None, 0, 0, self)
-        prog.setWindowTitle("Сохранение")
-        prog.setWindowModality(Qt.WindowModal)
-        prog.setAutoClose(False)
-        prog.setAutoReset(False)
-        prog.setMinimumDuration(400)
-        prog.setCancelButton(None)
-        prog.setValue(0)
+        from .progress import JobProgress
+        prog = JobProgress(self, "Сохранение", progress)
+        QTimer.singleShot(400, prog, prog.show)
+
         def show_progress(pos, total):
-            prog.setRange(0, total)
             action = "Обрабатываю лист" if opts.get("sheets") else "Сжимаю изображение"
-            prog.setLabelText(f"{action} {pos} из {total}…")
-            prog.setValue(pos - 1)
+            prog.update_progress(pos-1, total, f"{action} {pos} из {total}…")
 
         state = self.model.job_state()
         saved_snapshot = self.model.history_snapshot()
@@ -1042,7 +1036,7 @@ class DocTab(QWidget):
 
         def done(res):
             self._saving = False
-            prog.close()
+            prog.hide()
             prog.deleteLater()
             if page_ids is None and not opts.get("optimize") and not opts.get("sheets"):
                 self.model.mark_saved(saved_snapshot)
@@ -1060,7 +1054,7 @@ class DocTab(QWidget):
 
         def fail(msg):
             self._saving = False
-            prog.close()
+            prog.hide()
             prog.deleteLater()
             QMessageBox.critical(self, "Не получилось сохранить",
                                  f"Файл не изменён.\n\n{msg}")

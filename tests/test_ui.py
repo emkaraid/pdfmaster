@@ -783,3 +783,20 @@ def test_preview_and_compare(ui, fx, tmp_path):
         dialog.zoom.setCurrentIndex(2)
         dialog.reject()
     win.close_tab(win.tabs.indexOf(tab))
+
+
+def test_progress_does_not_dispatch_events_in_set_value(ui):
+    from PySide6.QtCore import QTimer
+    from pdfmaster.ui.progress import JobProgress
+    app, _, win = ui
+    progress = JobProgress(win, "Обновление", "Загрузка", True)
+    progress.show()
+    pump(app, .03)
+    events = []
+    QTimer.singleShot(0, lambda: events.append(1))
+    for pos in range(20):
+        progress.update_progress(pos, 20)
+    assert not events
+    progress.reject()
+    pump(app, .03)
+    assert events == [1] and not progress.isVisible()

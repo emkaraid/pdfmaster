@@ -238,7 +238,8 @@ class OptimizeDialog(QDialog):
                     self._apply_preset()
         else:
             hint = "Крупных сканов для сжатия нет. Рекомендуем «Стандарт»."
-        self.recommendation.setText(hint)
+        self._hint = hint
+        self.recommendation.setText("Подберём качество под указанный лимит." if self.preset.currentData() == "target" else hint)
         self.save_button.setEnabled(True)
         self.preview_button.setEnabled(True)
 
@@ -262,6 +263,8 @@ class OptimizeDialog(QDialog):
             "screen": "Для просмотра на экране. Мелкий текст на картинках может потерять чёткость.",
             "custom": "Вы задаёте качество изображений и выбираете, какие данные удалить из копии.",
         }[k])
+        if hasattr(self, "_hint"):
+            self.recommendation.setText("Подберём качество под указанный лимит." if k == "target" else self._hint)
         self.limit.setVisible(k == "target")
         self.more.setVisible(k not in ("phone_scans", "target"))
         if not self.more.isChecked():

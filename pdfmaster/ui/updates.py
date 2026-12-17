@@ -15,8 +15,10 @@ import sys
 import threading
 import urllib.request
 
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWidgets import QMessageBox, QProgressDialog
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QMessageBox
+
+from .progress import JobProgress
 
 from ..version import parse, version
 
@@ -168,23 +170,21 @@ class Updater:
             return
         self.busy = True
         dest = os.path.join(dest_dir, info["name"])
-        prog = QProgressDialog("Скачиваю обновление…", "Отмена", 0, max(1, info["size"]), self.parent)
-        prog.setWindowTitle("Обновление")
-        prog.setWindowModality(Qt.WindowModal)
-        prog.setMinimumDuration(0)
-        prog.setAutoClose(False)
-        prog.setAutoReset(False)
-        prog.setValue(0)
-        cancel = {"v": False}
-        prog.canceled.connect(lambda: cancel.__setitem__("v", True))
-        def progress(got, total):
-            if not cancel["v"]:
-                prog.setMaximum(total)
-                prog.setValue(got)
+        # QProgressDialog.setValue() в модальном режиме обрабатывает события
+        # повторно. При быстрой ошибке загрузки Qt мог удалить окно внутри setValue.
+        prog = JobProgress(self.parent, "Обновление", "Скачиваю обновление…", cancellable=True)
+        cancel = threading.Event()
+        prog.rejected.connect(cancel.set)
+        prog.show()
 
-        self.bridge.progress.connect(progress)
-        self.bridge.done.disconnect()
-        self.bridge.done.connect(lambda path, err: self._downloaded(prog, path, err))
+        def progress(got, total):
+            if not cancel.is_set():
+                prog.update_progress(got, total)
+
+        bridge = self.bridge
+        bridge.progress.connect(progress)
+        bridge.done.disconnect()
+        bridge.done.connect(lambda path, err: self._downloaded(prog, cancel.is_set(), path, err))
 
         def work():
             try:
@@ -194,33 +194,32 @@ class Updater:
                     total = int(r.headers.get("Content-Length") or info["size"] or 0)
                     got = 0
                     while True:
-                        if cancel["v"]:
+                        if cancel.is_set():
                             raise RuntimeError("отменено")
                         chunk = r.read(256 * 1024)
                         if not chunk:
                             break
                         f.write(chunk)
                         got += len(chunk)
-                        self.bridge.progress.emit(got, total)
-                if cancel["v"]:
+                        bridge.progress.emit(got, total)
+                if cancel.is_set():
                     raise RuntimeError("отменено")
                 if not got or (total and got != total):
                     raise RuntimeError("Установщик скачан не полностью. Повторите загрузку.")
                 os.replace(tmp, dest)
-                self.bridge.done.emit(dest, None)
+                bridge.done.emit(dest, None)
             except Exception as e:
                 try:
                     os.unlink(dest + ".part")
                 except OSError:
                     pass
-                self.bridge.done.emit(None, e)
+                bridge.done.emit(None, e)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _downloaded(self, prog, path, err) -> None:
+    def _downloaded(self, prog, canceled, path, err) -> None:
         self.busy = False
-        canceled = prog.wasCanceled()
-        prog.close()
+        prog.hide()
         prog.deleteLater()
         self.bridge.progress.disconnect()
         self.bridge.done.disconnect()
