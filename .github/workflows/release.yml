@@ -73,12 +73,14 @@ jobs:
           choco install poppler -y --no-progress
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          python -m pip install pytest-timeout==2.4.0
       - name: Иконка
         run: python packaging/make_icon.py
       - name: Автотесты
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest -q tests
+        timeout-minutes: 10
+        run: python -u -m pytest -v --timeout=60 --timeout-method=thread tests
       - name: Тестовые файлы (при ошибке — для разбора)
         if: failure()
         uses: actions/upload-artifact@v4
