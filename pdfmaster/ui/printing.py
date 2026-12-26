@@ -30,8 +30,8 @@ IS_WIN = sys.platform.startswith("win")
 def print_document(tab) -> None:
     if tab._printing:
         return
-    if tab.view.editing is not None:
-        tab.view.finish_edit(True)
+    if tab.view.editing is not None and not tab.view.finish_edit(True):
+        return
     n = len(tab.model.pages)
     if not n:
         return
@@ -54,6 +54,21 @@ def print_document(tab) -> None:
         idx = list(range(n))
     pids = [tab.model.pages[i]["id"] for i in idx]
     to_file = printer.outputFormat() == QPrinter.PdfFormat and printer.outputFileName()
+    if to_file:
+        from ..core import fileguard, saver
+        dest = os.path.realpath(printer.outputFileName())
+        if any(fileguard.same_file(dest, path) for t in tab.window().tabs_list()
+               for path in (t.model.path, t.pending_save, t.print_target, *(src.path for src in t.model.sources.values()))):
+            QMessageBox.warning(tab, "Печать", "Этот файл уже открыт. Выберите другое имя для печатной копии.")
+            return
+        try:
+            guard = {"revision": fileguard.revision(dest)}
+            if guard["revision"] and tab.ctx.settings.value("save/backup", True, type=bool):
+                guard["backup"] = str(fileguard.backup_path(dest))
+        except OSError as exc:
+            QMessageBox.warning(tab, "Печать", str(exc))
+            return
+        tab.print_target = dest
     use_lp = not to_file and not IS_WIN and bool(printer.printerName()) and shutil.which("lp")
     fd, tmp = tempfile.mkstemp(prefix="pdfm-print-", suffix=".pdf")
     os.close(fd)
@@ -66,6 +81,7 @@ def print_document(tab) -> None:
 
     def cleanup():
         tab._printing = False
+        tab.print_target = None
         prog.close()
         prog.deleteLater()
         try:
@@ -78,7 +94,10 @@ def print_document(tab) -> None:
             if prog.wasCanceled():
                 return
             if to_file:   # «Сохранить как PDF» в системном окне печати
-                shutil.copyfile(tmp, printer.outputFileName())
+                try:
+                    saver.write_atomic(dest, lambda output: shutil.copyfile(tmp, output), guard)
+                except fileguard.ChangedOnDisk:
+                    QMessageBox.warning(tab, "Печать", "Файл изменился на диске. Печатная копия не записана.")
             elif use_lp:
                 prog.setLabelText("Отправляю на принтер…")
                 QApplication.processEvents()
@@ -119,6 +138,25 @@ def paper_of(printer: QPrinter) -> tuple[float, float, float, str]:
     return w, h, margin, "" if key.lower().startswith("custom") else key
 
 
+def _bake_for_print(doc: fitz.Document) -> None:
+    """Переносим печатные пометки и поля в содержимое открытой в памяти копии."""
+    # show_pdf_page переносит только содержимое страницы. bake сам по себе
+    # включает и экранные пометки, поэтому скрываем их до преобразования.
+    needs_bake = False
+    for index in range(doc.page_count):
+        for xref, kind, _ in doc.page_annot_xrefs(index):
+            if not xref or kind in (fitz.PDF_ANNOT_LINK, fitz.PDF_ANNOT_POPUP):
+                continue
+            typ, value = doc.xref_get_key(xref, "F")
+            flags = int(value) if typ == "int" else 0
+            if flags & fitz.PDF_ANNOT_IS_PRINT:
+                needs_bake = True
+            else:
+                doc.xref_set_key(xref, "F", str(flags | fitz.PDF_ANNOT_IS_HIDDEN))
+    if needs_bake:
+        doc.bake(annots=True, widgets=True)
+
+
 def fit_to_paper(src_path: str, dst_path: str, w: float, h: float, margin: float = 12.0) -> int:
     """Каждый лист — на отдельный лист бумаги w×h (книжный): альбомные поворачиваются,
     большие (чертежи A1–A3) уменьшаются до поля печати, лист размера бумаги идёт 1:1.
@@ -126,6 +164,7 @@ def fit_to_paper(src_path: str, dst_path: str, w: float, h: float, margin: float
     src = fitz.open(src_path)
     out = fitz.open()
     try:
+        _bake_for_print(src)
         for p in src:
             r = p.rect                          # видимый размер, с учётом /Rotate
             rot = 90 if r.width > r.height else 0
@@ -137,7 +176,12 @@ def fit_to_paper(src_path: str, dst_path: str, w: float, h: float, margin: float
                 s = min((w - 2 * margin) / vw, (h - 2 * margin) / vh, 1.0)  # только уменьшаем
                 tw, th = vw * s, vh * s
                 target = fitz.Rect((w - tw) / 2, (h - th) / 2, (w + tw) / 2, (h + th) / 2)
-            page.show_pdf_page(target, src, p.number, rotate=rot)
+            # /Rotate поворачивает по часовой, show_pdf_page — против. Для
+            # расчёта области переноса ему нужен исходный, неповёрнутый CropBox.
+            rotation = p.rotation
+            if rotation:
+                p.set_rotation(0)
+            page.show_pdf_page(target, src, p.number, rotate=(rot - rotation) % 360)
         try:
             out.rewrite_images(dpi_threshold=400, dpi_target=300, quality=85, lossy=True, lossless=True,
                                bitonal=False, color=True, gray=True)

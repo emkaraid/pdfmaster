@@ -546,23 +546,43 @@ def test_print_cancel_before_worker_finishes(ui, fx, tmp_path, monkeypatch):
 
 
 def test_update_rejects_truncated_file(ui, tmp_path, monkeypatch):
+    import hashlib
     import io
+    import json
+
     from pdfmaster.ui import updates
     app, _, win = ui
     updater = updates.Updater(win)
+    info = updates._release_info("v1.4.0")
+    api = f"{updates.RELEASES_API}/tags/{info['tag']}"
+    payload = b"x" * 256
+    asset = {"name": info["name"], "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
     monkeypatch.setattr(updates.os.path, "expanduser", lambda _: str(tmp_path))
     warnings = []
-    monkeypatch.setattr(updates.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
-    def truncated(*args, **kwargs):
-        response = io.BytesIO(b"short")
-        response.headers = {"Content-Length": "256"}
+    calls = []
+    launched = []
+    monkeypatch.setattr(updates.subprocess, "Popen", lambda *args: launched.append(args))
+    monkeypatch.setattr(updates.os, "startfile", lambda *args: launched.append(args), raising=False)
+    monkeypatch.setattr(updates.QMessageBox, "information", lambda *args: warnings.append(args))
+    monkeypatch.setattr(updates.QMessageBox, "warning", lambda *args: warnings.append(args))
+    monkeypatch.setattr(updates.QMessageBox, "exec", lambda box: warnings.append(box.text()))
+
+    def truncated(req, **kwargs):
+        calls.append(req.full_url)
+        if req.full_url == api:
+            response = io.BytesIO(json.dumps({"tag_name": info["tag"], "assets": [asset]}).encode())
+            response.geturl = lambda: api
+            return response
+        response = io.BytesIO(payload[:5])
+        response.headers = {"Content-Length": str(len(payload))}
         return response
+
     monkeypatch.setattr(updates.urllib.request, "urlopen", truncated)
-    updater.bridge = updates._Bridge()
-    updater.bridge.done.connect(updater._checked)
-    updater._download({"url": "https://example.org/update", "name": "test.dmg", "size": 0})
+    updater._download(info)
     assert pump(app, until=lambda: not updater.busy)
-    assert warnings and "не полностью" in warnings[0]
+    assert calls == [api, info["url"]]
+    assert len(warnings) == 1 and "не полностью" in warnings[0]
+    assert not launched
     assert not list((tmp_path / "Downloads").iterdir())
 
 

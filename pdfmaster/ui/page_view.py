@@ -16,7 +16,8 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QKeySequence, QPainter,
                            QPainterPath, QPen, QPixmap, QPolygonF, QTextCursor, QTextOption, QTransform)
 from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsObject, QGraphicsPolygonItem,
-                               QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView, QMenu)
+                               QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView, QMenu,
+                               QMessageBox)
 
 from ..core import bake as B
 from ..core import fonts as F
@@ -109,7 +110,7 @@ class PageItem(QGraphicsObject):
         skip: list = []
         if ed and ed.pid == self.pid:
             oid = ed.obj["id"]
-            objs = [o for o in objs if o.get("id") != oid]
+            objs = [o for o in objs if o.get("id") != oid and o.get("id") not in ed.merged_ids]
             if ed.kind in ("line", "para"):
                 # пока идёт набор — старый текст убран целиком, новый показывает редактор
                 objs.append(dict(ed.obj, text="", style=None))
@@ -434,6 +435,7 @@ class InlineEditor(QGraphicsTextItem):
         super().__init__(parent)
         self.multiline = multiline
         self.on_finish = on_finish
+        self.change_connection = None
         self.setTextInteractionFlags(Qt.TextEditorInteraction)
         self.document().setDocumentMargin(0)
         opt = QTextOption()
@@ -468,7 +470,8 @@ class InlineEditor(QGraphicsTextItem):
             if e.reason() == Qt.ActiveWindowFocusReason or (fw is not None and fw is not self.scene().views()[0]
                                                             and self._is_props(fw)):
                 return
-            QTimer.singleShot(0, lambda: self.finish(True))
+            if not self._done:
+                QTimer.singleShot(0, self, lambda: not self.hasFocus() and self.finish(True))
 
     @staticmethod
     def _is_props(w) -> bool:
@@ -482,8 +485,17 @@ class InlineEditor(QGraphicsTextItem):
         if self._done:
             return
         self._done = True
-        self.setTextInteractionFlags(Qt.NoTextInteraction)
-        self.on_finish(commit)
+        if self.on_finish(commit) is False:
+            self._done = False
+            self.setFocus()
+            self.update()
+            return
+        # Редактор может оставаться на странице до следующего рендера.
+        # Отвязываем только наши обработчики и только после завершения правки.
+        if self.change_connection is not None:
+            self.document().contentsChanged.disconnect(self.change_connection)
+            self.change_connection = None
+        self.on_finish = None
 
     def paint(self, p, opt, w=None):
         # без серой рамки фокуса Qt
@@ -509,6 +521,7 @@ class EditSession:
         self.editor: InlineEditor | None = None
         self.masks: list[QGraphicsItem] = []
         self.orig_text = obj.get("text", "")
+        self.merged_ids: set[str] = set()
 
 
 # =============================================================== вид
@@ -560,7 +573,8 @@ class PageView(QGraphicsView):
     def rebuild(self) -> None:
         """Пересоздаёт листы по модели, сохраняя готовые картинки."""
         self._cancel_rubber()
-        self.finish_edit(True)
+        if not self.finish_edit(True):
+            return
         old = self.items_by_pid
         sc = self.scene()
         for it in list(self.obj_items.values()):
@@ -884,7 +898,8 @@ class PageView(QGraphicsView):
 
     def set_mode(self, mode: str) -> None:
         self._cancel_rubber()
-        self.finish_edit(True)
+        if not self.finish_edit(True):
+            return
         self._clear_tsel()
         self.mode = mode
         for it in self.items_by_pid.values():
@@ -1011,7 +1026,8 @@ class PageView(QGraphicsView):
             if ed is not None and (item is ed or (item is not None and item.parentItem() is ed)):
                 super().mousePressEvent(e)
                 return
-            self.finish_edit(True)
+            if not self.finish_edit(True):
+                return
         if e.button() == Qt.RightButton:
             super().mousePressEvent(e)
             return
@@ -1295,6 +1311,16 @@ class PageView(QGraphicsView):
                 m.addAction("Изменить текст", lambda: self.start_text_obj_edit(page, item.oid))
             m.addAction("Удалить", self.delete_selected)
             m.addSeparator()
+        window = self.window()
+        if hasattr(window, "a_modes") and not self.editing:
+            if self.tsel:
+                m.addAction(window.a_copy)
+            for mode in ("edit", "scan", "addtext", "stamp", "measure"):
+                m.addAction(window.a_modes[mode])
+            m.addSeparator()
+            m.addAction(window.a_save_as)
+            m.addAction(window.a_print)
+            m.addSeparator()
         idx = self.order.index(page.pid)
         m.addAction("Повернуть лист по часовой", lambda: self.tab.rotate_pages([page.pid], 90))
         m.addAction("Повернуть лист против часовой", lambda: self.tab.rotate_pages([page.pid], 270))
@@ -1303,6 +1329,7 @@ class PageView(QGraphicsView):
         m.addSeparator()
         m.addAction("Удалить лист", lambda: self.tab.delete_pages([page.pid]))
         m.exec(e.globalPos())
+        m.deleteLater()
 
     def keyPressEvent(self, e) -> None:
         if self.editing is not None:
@@ -1408,7 +1435,8 @@ class PageView(QGraphicsView):
         return {"file": path, "size": size, "color": color, "slant": False}
 
     def _open_editor(self, page: PageItem, obj: dict, is_new: bool, kind: str, click) -> None:
-        self.finish_edit(True)
+        if not self.finish_edit(True):
+            return
         self.select(None)
         sess = EditSession(page, obj, is_new, kind)
         self.editing = sess
@@ -1430,7 +1458,7 @@ class PageView(QGraphicsView):
         self._style_editor(sess)
         ed.setPlainText(obj.get("text", ""))
         self._place_editor(sess)
-        ed.document().contentsChanged.connect(lambda s=sess: self._editor_changed(s))
+        ed.change_connection = ed.document().contentsChanged.connect(self._editor_changed)
         ed.setFocus(Qt.MouseFocusReason)
         self.setFocus()
         ed.setFocus()
@@ -1514,9 +1542,15 @@ class PageView(QGraphicsView):
             sess.editor.setFont(f)
             self._place_editor(sess)
 
-    def _editor_changed(self, sess: EditSession) -> None:
+    def _schedule_edit_draft(self) -> None:
         if hasattr(self.tab, "draft"):
             self.tab.draft.typing()
+
+    def _editor_changed(self) -> None:
+        sess = self.editing
+        if sess is None:
+            return
+        self._schedule_edit_draft()
         if sess.kind == "para":
             self.tab.schedule_para_hint()
         if sess.kind == "text" and sess.editor is not None:
@@ -1530,15 +1564,31 @@ class PageView(QGraphicsView):
                 QTimer.singleShot(0, lambda s=sess: self._auto_paragraph(s))
 
     def _auto_paragraph(self, sess: EditSession) -> None:
-        if self.editing is not sess or sess.kind != "line":
+        if self.editing is not sess or sess.kind != "line" or sess.editor._done:
             return
         pos = sess.editor.textCursor().position()
         self.toggle_paragraph(cursor_in_line=pos)
         self.tab.toast("Текст не помещается в строку — переношу по ширине абзаца")
 
-    def _editor_done(self, sess: EditSession, commit: bool) -> None:
+    def _confirm_edit(self, sess: EditSession, obj: dict) -> bool:
+        page = self.model.src_page(sess.page.ref)
+        outside, overlap = B.edit_overflow(page, obj, self.tab.lines_cached(sess.pid),
+                                           self.model.page_objs(sess.pid))
+        if not outside and not overlap:
+            return True
+        reasons = []
+        if outside:
+            reasons.append("Текст выходит за границу поля, ячейки или страницы.")
+        if overlap:
+            reasons.append("Текст может перекрыть соседний абзац.")
+        answer = QMessageBox.warning(self, "Проверьте расположение текста",
+                                     " ".join(reasons) + "\n\nПрименить правку?",
+                                     QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        return answer == QMessageBox.Yes
+
+    def _editor_done(self, sess: EditSession, commit: bool) -> bool:
         if self.editing is not sess:
-            return
+            return True
         page = sess.page
         ed = sess.editor
         text = ed.toPlainText()
@@ -1565,15 +1615,23 @@ class PageView(QGraphicsView):
                             self.model.commit()
                             changed = True
             else:
-                o["text"] = text
+                o = dict(o, text=text)
                 orig_join = join_para_text([ln["text"] for ln in o["lines"]]) if o.get("para") else o["lines"][0]["text"]
                 untouched = text == orig_join and not o.get("style")
-                if sess.is_new:
+                cur = self.model.find_obj(o["id"])[1]
+                if not untouched and text.strip() and cur != o and not self._confirm_edit(sess, o):
+                    self.setFocus()
+                    return False
+                for oid in sess.merged_ids:
+                    self.model.remove_obj(oid, commit=False)
+                if sess.merged_ids and untouched:
+                    self.model.commit()
+                    changed = True
+                elif sess.is_new:
                     if not untouched:
                         self.model.add_obj(sess.pid, o)
                         changed = True
                 else:
-                    cur = self.model.find_obj(o["id"])[1]
                     if untouched:
                         self.model.remove_obj(o["id"])
                         changed = True
@@ -1592,10 +1650,13 @@ class PageView(QGraphicsView):
             page.clear_ghosts()
         self.editingChanged.emit()
         self.selectionChanged.emit()
+        return True
 
-    def finish_edit(self, commit: bool = True) -> None:
+    def finish_edit(self, commit: bool = True) -> bool:
+        """False — пользователь оставил редактор открытым, действие нужно прервать."""
         if self.editing is not None and self.editing.editor is not None:
             self.editing.editor.finish(commit)
+        return self.editing is None
 
     def apply_style_to_edit(self, **style) -> None:
         """Изменение шрифта/размера/цвета из панели свойств во время правки."""
@@ -1609,6 +1670,8 @@ class PageView(QGraphicsView):
             st = dict(o.get("style") or {})
             st.update(style)
             o["style"] = st
+        # Смена цвета или других свойств не всегда вызывает contentsChanged.
+        self._schedule_edit_draft()
         self._style_editor(sess)
         self._place_editor(sess)
         sess.editor.setFocus()
@@ -1625,8 +1688,9 @@ class PageView(QGraphicsView):
         if sess.kind == "line":
             lines = self.tab.lines_cached(page.pid) or []
             para = paragraph_of(lines, o["lines"][0]) or [o["lines"][0]]
-            if self.model.find_obj(o["id"])[1] is not None:
-                self.model.remove_obj(o["id"], commit=False)
+            # До подтверждения скрываем прежние правки только в предпросмотре.
+            if not sess.is_new:
+                sess.merged_ids.add(o["id"])
             # строки абзаца, уже правленные по отдельности, включаем в абзац
             texts = []
             k_cur = 0
@@ -1638,7 +1702,7 @@ class PageView(QGraphicsView):
                 other = self.model.edit_for_line(page.pid, line_key(ln))
                 if other is not None and not other.get("para"):
                     texts.append(other["text"])
-                    self.model.remove_obj(other["id"], commit=False)
+                    sess.merged_ids.add(other["id"])
                 else:
                     texts.append(ln["text"])
             o["lines"] = para
@@ -1690,9 +1754,8 @@ class PageView(QGraphicsView):
         for g in [sess.editor] + sess.masks:
             if g.scene():
                 g.scene().removeItem(g)
-        if self.model.find_obj(oid)[1] is not None:
-            self.model.remove_obj(oid, commit=False)
-        # (при переходе к абзацу правки отдельных строк уже убраны — фиксируем это одним шагом)
+        for edit_id in sess.merged_ids | {oid}:
+            self.model.remove_obj(edit_id, commit=False)
         self.model.commit()
         self.tab.after_change(pages=[page.pid])
         self.editingChanged.emit()

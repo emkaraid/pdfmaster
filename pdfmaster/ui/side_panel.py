@@ -408,6 +408,37 @@ class StampPanel(QWidget):
             self.size_lbl.setText(f"Размер: {o['w'] * mm:.0f} × {o['h'] * mm:.0f} мм, поворот {o.get('angle', 0) % 360:.0f}°")
 
 
+class EditGuide(QWidget):
+    action = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        lay.addWidget(_title("Правка текста"))
+        guide = QFrame()
+        guide.setObjectName("guide")
+        block = QVBoxLayout(guide)
+        block.setSpacing(8)
+        block.addWidget(QLabel("Выберите строку на листе"))
+        block.addWidget(_hint("Здесь появятся шрифт, размер и цвет. Для правки нескольких строк "
+                              "выберите «Править абзац целиком»."))
+        block.addWidget(_hint("Enter — закончить правку строки. ⌘Z — отменить изменение."))
+        lay.addWidget(guide)
+        lay.addSpacing(5)
+        lay.addWidget(_title("Другие действия"))
+        for mode, name, icon in (("addtext", "Добавить текст", "addtext"), ("scan", "Править скан", "scan"),
+                                 ("ocr", "Распознать текст…", "search")):
+            button = QPushButton(icons.icon(icon), "  " + name)
+            button.setProperty("listitem", True)
+            button.clicked.connect(lambda _, key=mode: self.action.emit(key))
+            lay.addWidget(button)
+        lay.addWidget(_hint("Если строка не выделяется, это может быть изображение. "
+                            "Для замены слова обведите его в режиме «Скан»."))
+        lay.addStretch()
+
+
 class PagesPanel(QWidget):
     action = Signal(str)
 
@@ -428,7 +459,8 @@ class PagesPanel(QWidget):
             b.clicked.connect(lambda _=False, k=key: self.action.emit(k))
             lay.addWidget(b)
 
-        lay.setSpacing(5)
+        lay.setSpacing(4)
+        btn("organize", "grid", "Управление листами", "Крупные миниатюры, поворот и перестановка")
         for key, ic, text, tip in (
                 ("rot", "rotate", "Повернуть по часовой", "Повернуть выбранные листы (или текущий)"),
                 ("rotl", "rotateleft", "Повернуть против часовой", ""),
@@ -440,8 +472,7 @@ class PagesPanel(QWidget):
             btn(key, ic, text, tip)
         lay.addSpacing(8)
         keys = "Ctrl или Shift" if platform_text.IS_WIN else "⌘ или ⇧"
-        lay.addWidget(_hint("Перетаскивайте миниатюры, чтобы менять порядок листов. Для выбора нескольких "
-                            f"удерживайте {keys}. Файлы из Finder можно бросить прямо в колонку миниатюр."))
+        lay.addWidget(_hint(f"Для выбора нескольких листов удерживайте {keys}."))
         lay.addSpacing(14)
         lay.addWidget(_title("Документ"))
         btn("scan", "scan", "Правка скана", "Заменить слово или цифры на изображении (⇧⌘K)")
@@ -537,11 +568,12 @@ class SidePanel(QScrollArea):
         self.text = TextProps()
         self.stamps = StampPanel()
         self.pages = PagesPanel()
+        self.guide = EditGuide()
         self.scan = ScanPanel()
         self.erase = EraseProps()
         from .measure_tool import MeasurePanel
         self.measure = MeasurePanel()
-        for w in (self.pages, self.text, self.stamps, self.scan, self.erase, self.measure):
+        for w in (self.pages, self.guide, self.text, self.stamps, self.scan, self.erase, self.measure):
             self.stack.addWidget(w)
         lay.addLayout(self.stack)
         lay.addStretch(0)
@@ -559,5 +591,5 @@ class SidePanel(QScrollArea):
         self.widget().setFixedWidth(self.viewport().width())
 
     def show_page(self, name: str) -> None:
-        self.stack.setCurrentWidget({"text": self.text, "stamps": self.stamps, "pages": self.pages,
+        self.stack.setCurrentWidget({"guide": self.guide, "text": self.text, "stamps": self.stamps, "pages": self.pages,
                                      "scan": self.scan, "erase": self.erase, "measure": self.measure}[name])

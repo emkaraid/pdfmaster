@@ -125,6 +125,14 @@ class Worker:
             _, aid, png = msg
             self.assets[aid] = png
             return None
+        if kind == "recent":
+            _, rid, path = msg
+            with fitz.open(path) as doc:
+                if doc.needs_pass or doc.is_encrypted or not doc.page_count:
+                    return ("cover", rid, None)
+                page = doc[0]
+                scale = 92 / max(1, page.rect.width, page.rect.height)
+                return ("cover", rid, page.get_pixmap(matrix=fitz.Matrix(scale, scale)).tobytes("png"))
         if kind == "render":
             _, rid, sid, idx, rot, objs, skip, scale, clip = msg
             dl, page = self._page_dl(sid, idx, objs, skip)
@@ -198,7 +206,11 @@ class Worker:
                 return (kind, rid, data)
         if kind == "save":
             _, rid, state, path, options, page_ids = msg
-            info = saver.save(self.sources, state, self.assets, path, options, page_ids=page_ids, progress=progress)
+            from ..core.fileguard import ChangedOnDisk
+            try:
+                info = saver.save(self.sources, state, self.assets, path, options, page_ids=page_ids, progress=progress)
+            except ChangedOnDisk:
+                return ("changed", rid, None)
             return ("saved", rid, info)
         if kind == "scale":
             _, rid, sid, idx = msg

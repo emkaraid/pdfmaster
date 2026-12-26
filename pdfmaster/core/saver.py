@@ -1,12 +1,14 @@
 """Сборка итогового PDF и атомарная запись на диск."""
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import tempfile
 
 import pymupdf as fitz
 
+from . import fileguard
 from .bake import BakeContext, bake_page
 
 # Варианты сжатия при сохранении. Нарочно без «агрессивных» режимов:
@@ -94,7 +96,7 @@ def save_options(main, options: dict) -> dict:
     return kw
 
 
-def write_atomic(path: str, writer) -> None:
+def write_atomic(path: str, writer, guard=None) -> dict:
     """writer(tmp_path) пишет файл; затем он атомарно заменяет path."""
     d = os.path.dirname(os.path.abspath(path)) or "."
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".pdfm-tmp", dir=d)
@@ -103,19 +105,31 @@ def write_atomic(path: str, writer) -> None:
         writer(tmp)
         with open(tmp, "rb+") as f:
             os.fsync(f.fileno())
-        # проверим, что записанное открывается (из памяти: открытый файл Windows не даст удалить)
-        with open(tmp, "rb") as f:
-            chk = fitz.open(stream=f.read(), filetype="pdf")
-        n = chk.page_count
-        chk.close()
+        # На Windows MuPDF может оставить открытым повреждённый файл.
+        if os.name == "nt":
+            with open(tmp, "rb") as f:
+                check = fitz.open(stream=f.read(), filetype="pdf")
+        else:
+            check = fitz.open(tmp, filetype="pdf")
+        with check:
+            n = check.page_count
         if n <= 0:
             raise IOError("записанный файл пуст")
+        info = {}
+        if guard is not None:
+            with open(tmp, "rb") as f:
+                info["disk_digest"] = hashlib.file_digest(f, "sha256").hexdigest()
+            fileguard.check_and_backup(path, guard)
         try:
             st = os.stat(path)
             os.chmod(tmp, st.st_mode & 0o7777)
         except FileNotFoundError:
             os.chmod(tmp, 0o644)
+        if guard is not None and fileguard.revision(path) != guard["revision"]:
+            raise fileguard.ChangedOnDisk
         os.replace(tmp, path)
+        if guard is not None:
+            info["disk_revision"] = fileguard.revision(path)
         try:  # fsync каталога — чтобы переименование пережило сбой питания
             dfd = os.open(d, os.O_RDONLY)
             try:
@@ -124,6 +138,7 @@ def write_atomic(path: str, writer) -> None:
                 os.close(dfd)
         except OSError:
             pass
+        return info
     except BaseException:
         try:
             os.unlink(tmp)
@@ -145,8 +160,8 @@ def save(sources: dict, state: dict, assets: dict, path: str, options: dict | No
         def copy_original(tmp):
             with open(tmp, "wb") as file:
                 file.write(main.data)
-        write_atomic(path, copy_original)
-        return {"size": len(main.data), "pages": main.page_count}
+        details = write_atomic(path, copy_original, options.get("guard"))
+        return {"size": len(main.data), "pages": main.page_count, **details}
     with build_document(sources, state, assets, page_ids) as doc:
         if _uses_substitute_fonts(state, set(page_ids) if page_ids else None):
             try:
@@ -168,6 +183,6 @@ def save(sources: dict, state: dict, assets: dict, path: str, options: dict | No
             from . import optimize
             details = optimize.apply(doc, opt, progress)
             kw.update(optimize.save_kwargs(opt))
-        write_atomic(path, lambda tmp: doc.save(tmp, **kw))
+        details.update(write_atomic(path, lambda tmp: doc.save(tmp, **kw), options.get("guard")))
         n = doc.page_count
     return {"size": os.path.getsize(path), "pages": n, **details}

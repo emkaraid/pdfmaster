@@ -120,6 +120,15 @@ def stylesheet() -> str:
     t = tokens()
     up, down = _chevron_png(t["text2"], True), _chevron_png(t["text2"], False)
     return f"""
+QDialog, QMessageBox {{ background: {t['bg']}; color: {t['text']}; }}
+QDialog QLabel, QMessageBox QLabel {{ color: {t['text']}; }}
+QDialog QGroupBox {{ margin-top: 12px; padding: 14px 10px 8px; border: 1px solid {t['border']};
+    border-radius: 10px; background: {t['surface']}; }}
+QDialog QGroupBox::title {{ subcontrol-origin: margin; left: 10px; color: {t['text2']};
+    padding: 0 4px; font-weight: 600; }}
+QPushButton:focus {{ border-color: {t['accent']}; }}
+QDialog QPushButton:default:enabled {{ background: {t['accent']}; color: white; border-color: {t['accent']}; }}
+QDialog QPushButton:default:hover {{ background: {t['accent_hover']}; }}
 QLabel#scanPreview {{
     background: {t['surface2']}; color: {t['text2']}; border: 1px solid {t['border']}; border-radius: 8px;
 }}
@@ -136,11 +145,11 @@ QMainWindow, QStackedWidget#rootStack, QWidget#welcome {{ background: {t['bg']};
 /* ---------- панель инструментов ---------- */
 QToolBar#main {{
     background: {t['surface']}; border: none; border-bottom: 1px solid {t['border']};
-    padding: 5px 10px; spacing: 2px;
+    padding: 6px 8px; spacing: 2px;
 }}
 QToolBar#main QToolButton {{
-    border: none; border-radius: 8px; padding: 4px 7px; margin: 0 1px;
-    color: {t['text2']}; font-size: 12px;
+    border: none; border-radius: 8px; padding: 5px 5px; margin: 0 1px;
+    color: {t['text2']}; font-size: 13px; font-weight: 500;
 }}
 QToolBar#main QToolButton:hover {{ background: {t['hover']}; color: {t['text']}; }}
 QToolBar#main QToolButton:pressed {{ background: {t['pressed']}; }}
@@ -197,7 +206,12 @@ QPushButton[listitem="true"] {{
 }}
 QPushButton[listitem="true"]:hover {{ background: {t['hover']}; }}
 QPushButton[listitem="true"]:pressed {{ background: {t['pressed']}; }}
-QPushButton[danger="true"] {{ color: #C0262D; }}
+QPushButton[danger="true"] {{ color: {t['accent_text']}; }}
+QFrame#guide {{ background: {t['surface2']}; border: 1px solid {t['border']}; border-radius: 12px; }}
+QPushButton[quick="true"] {{ background: {t['surface2']}; font-weight: 500; padding: 10px 8px; }}
+QPushButton[quick="true"]:hover {{ color: {t['accent_text']}; border-color: {t['accent']}; }}
+QToolBar#main[compact="true"] QToolButton {{ font-size: 12px; padding: 4px 3px; }}
+QToolBar#main[compact="true"]::separator {{ margin: 6px 4px; }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background: {t['surface']}; color: {t['text']};
@@ -245,9 +259,9 @@ QComboBox QAbstractItemView {{
 /* ---------- панели ---------- */
 QScrollArea#sidePanel, QWidget#propsPanel {{ background: {t['surface']}; border: none; }}
 QScrollArea#sidePanel {{ border-left: 1px solid {t['border']}; }}
-QLabel[role="title"] {{ color: {t['text']}; font-size: 15px; font-weight: 700; }}
+QLabel[role="title"] {{ color: {t['text']}; font-size: 17px; font-weight: 650; }}
 QLabel[role="section"] {{ color: {t['text3']}; font-size: 11px; font-weight: 600; letter-spacing: 0.5px; }}
-QLabel[role="hint"] {{ color: {t['text2']}; font-size: 11px; }}
+QLabel[role="hint"] {{ color: {t['text2']}; font-size: 12px; }}
 QFrame#hintBox {{ background: {t['surface2']}; border: 1px solid {t['border']}; border-radius: 9px; }}
 QListWidget#thumbs {{ background: {t['surface2']}; border: none; border-right: 1px solid {t['border']}; outline: none; }}
 QSplitter::handle {{ background: {t['border']}; }}
@@ -272,14 +286,14 @@ QStatusBar QToolButton:hover {{ background: {t['hover']}; }}
 
 /* ---------- стартовый экран ---------- */
 QFrame#welcomeCard {{ background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 18px; }}
-QLabel#welcomeTitle {{ color: {t['text']}; font-size: 26px; font-weight: 700; }}
+QLabel#welcomeTitle {{ color: {t['text']}; font-size: 29px; font-weight: 700; }}
 QLabel#welcomeSub {{ color: {t['text2']}; font-size: 13px; }}
 QFrame#dropZone {{
     background: {t['surface2']}; border: 2px dashed {t['border2']}; border-radius: 14px;
 }}
 QFrame#dropZone[active="true"] {{ background: {t['accent_tint']}; border-color: {t['accent']}; }}
 QLabel#dropTitle {{ color: {t['text']}; font-size: 15px; font-weight: 600; }}
-QLabel#dropSub {{ color: {t['text3']}; font-size: 12px; }}
+QLabel#dropSub {{ color: {t['text2']}; font-size: 13px; }}
 QPushButton[recent="true"] {{
     text-align: left; padding: 8px 12px; background: transparent; color: {t['text']};
     border: 1px solid transparent; border-radius: 10px;

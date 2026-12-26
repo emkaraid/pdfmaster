@@ -8,8 +8,8 @@ from ..core.ops import parse_ranges
 
 
 def process_dialog(tab, mode):
-    if tab.view.editing is not None:
-        tab.view.finish_edit(True)
+    if tab.view.editing is not None and not tab.view.finish_edit(True):
+        return
     m = tab.model
     dlg = QDialog(tab)
     dlg.setWindowTitle("Обработка сканов")

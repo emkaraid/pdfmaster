@@ -89,6 +89,10 @@ def main(argv: list[str] | None = None) -> int:
     script = os.environ.get("PDFM_SELFTEST_SCRIPT")
     if not script and not os.environ.get("PDFM_SELFTEST_SHOT"):
         from .ui.recovery import recover
+        from .ui.preferences import resume
+        if not files and not app.pending:
+            QTimer.singleShot(180, win, lambda: resume(win))
+        QTimer.singleShot(2000, win, lambda: win.updater().maybe_check())
         QTimer.singleShot(300, win, lambda: recover(win))
     if script:  # прогон сценария внутри собранного приложения (проверка сборки)
         def run_script():

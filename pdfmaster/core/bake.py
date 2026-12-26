@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import pymupdf as fitz
 
 from . import fonts as F
-from .textlines import color_int_to_rgb, hex_to_rgb
+from .textlines import color_int_to_rgb, column_limit_from, extract_lines, hex_to_rgb, line_key
 
 GOST_SLANT = math.tan(math.radians(15))
 LINE_GAP = 1.2  # межстрочный интервал нового текста, в размерах шрифта
@@ -597,7 +597,6 @@ def para_geometry(lines: list[dict]) -> dict:
     right = max(ends)
     # правый край колонки/ячейки (если известен): по нему и переносим — так строка,
     # уже вылезшая за поле, вернётся в колонку, а одиночная строка получит место
-    from .textlines import column_limit_from
     lims = [v for v in (column_limit_from(ln, O, d) for ln in lines) if v is not None]
     col_right = min(lims) if lims else None
     align = "left"
@@ -670,6 +669,87 @@ def para_rows(page: fitz.Page, lines: list[dict], new: str, style: dict | None) 
     """Сколько строк займёт абзац после правки и каким кеглем (для подсказки в интерфейсе)."""
     plan_para_edit(F.PageFonts(page), lines, new, style)
     return plan_para_edit.last_rows, plan_para_edit.last_size
+
+
+def _plan_edit(pf: F.PageFonts, obj: dict):
+    lines, text, style = obj["lines"], obj.get("text", ""), obj.get("style")
+    if obj.get("para"):
+        return plan_para_edit(pf, lines, text, style)
+    remove, runs = plan_line_edit(pf, lines[0], text, style)
+    return [remove], runs
+
+
+def _run_bounds(run: Run) -> fitz.Rect | None:
+    """Границы набранного фрагмента без крайних пробелов, в осях строки."""
+    st = run.style
+    visible = [(x, x + st.advance(ch)) for ch, x in run.glyphs if not ch.isspace()]
+    if not visible:
+        return None
+    return fitz.Rect(min(a for a, _ in visible), -st.ascender() * st.size,
+                     max(b for _, b in visible), -st.descender() * st.size)
+
+
+def _run_matrix(run: Run) -> fitz.Matrix:
+    dx, dy = run.d
+    return fitz.Matrix(dx, dy, -dy, dx, *run.origin)
+
+
+def edit_overflow(page: fitz.Page, obj: dict, page_lines: list[dict] | None, objects=()) -> tuple[bool, bool]:
+    """Выход за поле и пересечение с чужим текстом после переноса и подбора кегля."""
+    pf = F.PageFonts(page)
+    lines = obj["lines"]
+    _, runs = _plan_edit(pf, obj)
+    if not runs:
+        return False, False
+    # Сравниваем в осях редактируемой строки, в том числе для вертикальных надписей.
+    local = ~_run_matrix(runs[0])
+    sheet = (page.rect * page.derotation_matrix) + (-1, -1, 1, 1)
+    limits = [column_limit_from(ln, runs[0].origin, runs[0].d) for ln in lines]
+    right = min((v for v in limits if v is not None), default=math.inf)
+    own = {line_key(ln) for ln in lines}
+    neighbours = []
+    for other in objects:
+        if other["t"] == "edit":
+            keys = {line_key(ln) for ln in other["lines"]}
+            if keys & own:
+                continue
+            own.update(keys)
+            _, other_runs = _plan_edit(pf, other)
+        elif other["t"] == "text":
+            other_runs = text_obj_layout(other)[0]
+        else:
+            continue
+        for run in other_runs:
+            box = _run_bounds(run)
+            if box:
+                neighbours.append(box * (_run_matrix(run) * local))
+    if page_lines is None:
+        page_lines = extract_lines(page)
+    for ln in page_lines:
+        if line_key(ln) in own or not any(s.get("alpha", 255) for s in ln["spans"]):
+            continue
+        if abs(runs[0].d[0]) < 1e-6 or abs(runs[0].d[1]) < 1e-6:
+            neighbours.append(fitz.Rect(ln["bbox"]) * local)
+        else:
+            neighbours.append(fitz.Quad([ln["quad"][i] for i in (3, 2, 0, 1)]).transform(local).rect)
+
+    outside = overlap = False
+    for run in runs:
+        box = _run_bounds(run)
+        if not box:
+            continue
+        matrix = _run_matrix(run)
+        row = box * (matrix * local)
+        if row.x1 > right + 1 or not sheet.contains(box * matrix):
+            outside = True
+        # Метрики шрифта включают межстрочный просвет. Касание краёв
+        # соседних строк не означает наложения самих букв.
+        if not overlap:
+            overlap = any(min(row.y1, r.y1) - max(row.y0, r.y0) > 0.35 * min(row.height, r.height)
+                          and min(row.x1, r.x1) - max(row.x0, r.x0) > 1 for r in neighbours)
+        if outside and overlap:
+            break
+    return outside, overlap
 
 
 def _char_redact_rect(c) -> fitz.Rect:
@@ -784,15 +864,8 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
     for o in objs:
         if o.get("t") != "edit":
             continue
-        lines = o["lines"]
-        new = o.get("text", "")
-        if o.get("para"):
-            removes, runs = plan_para_edit(pf, lines, new, o.get("style"))
-            for ln, rem in zip(lines, removes):
-                text_rects += [_char_redact_rect(ln["chars"][i]) for i in rem]
-        else:
-            ln = lines[0]
-            rem, runs = plan_line_edit(pf, ln, new, o.get("style"))
+        removes, runs = _plan_edit(pf, o)
+        for ln, rem in zip(o["lines"], removes):
             text_rects += [_char_redact_rect(ln["chars"][i]) for i in rem]
         plans[id(o)] = runs
 

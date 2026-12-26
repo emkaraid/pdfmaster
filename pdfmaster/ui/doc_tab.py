@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, Q
                                QMessageBox, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
-from ..core import images, ops
+from ..core import fileguard, images, ops
 from ..core.model import DocModel, NeedPassword, WrongPassword
 from ..core.textlines import color_int_to_rgb, rgb_to_hex
 from ..render.budget import ECONOMY
@@ -137,6 +137,8 @@ class DocTab(QWidget):
         self._search = {"query": "", "results": {}, "flat": [], "i": -1}
         self._restricted_ok = False
         self._saving = self._printing = False
+        self.pending_save = None
+        self.print_target = None
         self._register_sources()
 
         root = QVBoxLayout(self)
@@ -209,6 +211,7 @@ class DocTab(QWidget):
         sp.stamps.rotate.connect(self.rotate_selected_obj)
         sp.stamps.deleteObj.connect(self.view.delete_selected)
         sp.pages.action.connect(self._page_action)
+        sp.guide.action.connect(self._page_action)
         sp.erase.whiteChanged.connect(self._erase_white)
         sp.erase.deleteObj.connect(self.view.delete_selected)
         from .measure_tool import MeasureTool
@@ -271,7 +274,8 @@ class DocTab(QWidget):
 
     def show_organizer(self, on: bool) -> None:
         if on:
-            self.view.finish_edit(True)
+            if not self.view.finish_edit(True):
+                return
             self.organizer.grid.select_pids(self.thumbs.selected_pids())
             self.center.setCurrentWidget(self.organizer)
             self.organizer.grid.setFocus()
@@ -436,7 +440,8 @@ class DocTab(QWidget):
             if ed.editor.document().isUndoAvailable():
                 ed.editor.document().undo()
                 return
-            self.view.finish_edit(True)
+            if not self.view.finish_edit(True):
+                return
         before = [(p["id"], p["rot"]) for p in self.model.pages]
         if self.model.undo():
             after = [(p["id"], p["rot"]) for p in self.model.pages]
@@ -458,6 +463,8 @@ class DocTab(QWidget):
     # ------------------------------------------------------------ режимы и панель
 
     def set_mode(self, mode: str) -> None:
+        if self.view.editing is not None and not self.view.finish_edit(True):
+            return
         if self.mode == "measure" and mode != "measure":
             self.measure.cancel()
         self.mode = mode
@@ -517,7 +524,9 @@ class DocTab(QWidget):
             sp.erase.show_obj(o)
             sp.show_page("erase")
             return
-        if self.mode == "scan":
+        if self.mode == "edit":
+            sp.show_page("guide")
+        elif self.mode == "scan":
             sp.show_page("scan")
         elif self.mode == "measure":
             sp.show_page("measure")
@@ -599,12 +608,16 @@ class DocTab(QWidget):
         return [self.model.pages[i]["id"]] if 0 <= i < len(self.model.pages) else []
 
     def rotate_pages(self, pids, delta: int = 90) -> None:
+        if self.view.editing is not None and not self.view.finish_edit(True):
+            return
         if not pids:
             return
         self.model.rotate_pages(pids, delta)
         self.after_change(structure=True)
 
     def delete_pages(self, pids) -> None:
+        if self.view.editing is not None and not self.view.finish_edit(True):
+            return
         if not pids:
             return
         if len(pids) >= len(self.model.pages):
@@ -623,6 +636,8 @@ class DocTab(QWidget):
         return self.view.current_page() + 1
 
     def insert_blank(self, at: int | None = None) -> None:
+        if self.view.editing is not None and not self.view.finish_edit(True):
+            return
         if at is None:
             at = self._insert_position()
         like = self.model.pages[max(0, min(at - 1, len(self.model.pages) - 1))]["id"] if self.model.pages else None
@@ -639,6 +654,8 @@ class DocTab(QWidget):
             self.insert_files(paths, at)
 
     def insert_files(self, paths: list[str], at: int) -> None:
+        if self.view.editing is not None and not self.view.finish_edit(True):
+            return
         n = 0
         first = None
         for p in paths:
@@ -666,6 +683,9 @@ class DocTab(QWidget):
             self.toast(f"Добавлено листов: {n}")
 
     def _on_thumb_order(self, order: list) -> None:
+        if not self.view.finish_edit(True):
+            self.thumbs.refresh()
+            return
         if order != [p["id"] for p in self.model.pages]:
             self.model.set_order(order)
             self.after_change(structure=True)
@@ -705,8 +725,10 @@ class DocTab(QWidget):
         elif act == "print":
             from .printing import print_document
             print_document(self)
-        elif act == "scan":
-            self.ctx.request_mode("scan")
+        elif act in ("scan", "addtext"):
+            self.ctx.request_mode(act)
+        elif act == "organize":
+            self.ctx.request_organizer(True)
         elif act == "compare":
             from .compare_dialog import compare_dialog
             compare_dialog(self)
@@ -985,7 +1007,8 @@ class DocTab(QWidget):
 
     def save(self, done_cb=None) -> None:
         if self.view.editing is not None:
-            self.view.finish_edit(True)
+            if not self.view.finish_edit(True):
+                return
         if not self.model.path or self._needs_scan_copy():
             self.save_as(done_cb)
             return
@@ -1005,14 +1028,17 @@ class DocTab(QWidget):
         return bool(src and path and (src == path or
                     (os.path.exists(path) and os.path.exists(src) and os.path.samefile(src, path))))
 
-    def save_as(self, done_cb=None) -> None:
+    def save_as(self, done_cb=None, suggest_copy=False) -> None:
         if self.view.editing is not None:
-            self.view.finish_edit(True)
+            if not self.view.finish_edit(True):
+                return
         if not self._confirm_restrictions():
             return
         start = self.model.path or os.path.join(self.ctx.last_dir(), self.model.name)
         if self._needs_scan_copy():
             start = os.path.splitext(start)[0] + " — исправлено.pdf"
+        elif suggest_copy:
+            start = os.path.splitext(start)[0] + " — копия.pdf"
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить как", start, PDF_FILTER)
         if not path:
             return
@@ -1020,19 +1046,63 @@ class DocTab(QWidget):
             path += ".pdf"
         self.ctx.set_last_dir(path)
 
-        def after(ok, path=path):
-            if ok:
-                self.model.path = path
-                self.model.name = os.path.basename(path)
-                self.ctx.add_recent(path)
-                self.titleChanged.emit()
+        self._save_to(path, done_cb=done_cb, as_new=True)
+
+    def _conflict_choice(self, path):
+        box = QMessageBox(self)
+        box.setWindowTitle("Файл изменился на диске")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"«{os.path.basename(path)}» изменён или перемещён после открытия.")
+        box.setInformativeText("Сохраните правки в отдельный файл. При замене версия на диске будет перезаписана.")
+        copy = box.addButton("Сохранить копию…", QMessageBox.AcceptRole)
+        reload = box.addButton("Перечитать с диска", QMessageBox.ActionRole)
+        reload.setEnabled(os.path.isfile(path))
+        replace = box.addButton("Заменить", QMessageBox.DestructiveRole)
+        cancel = box.addButton("Отмена", QMessageBox.RejectRole)
+        box.setEscapeButton(cancel)
+        box.setDefaultButton(copy)
+        box.exec()
+        return {copy: "copy", reload: "reload", replace: "replace"}.get(box.clickedButton(), "cancel")
+
+    def _conflict(self, path, done_cb, current):
+        try:
+            revision = fileguard.revision(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Не удалось проверить файл", str(exc))
             if done_cb:
-                done_cb(ok)
+                done_cb(False)
+            return
+        choice = self._conflict_choice(path) if current else "cancel"
+        if not current:
+            QMessageBox.warning(self, "Сохранение отменено",
+                                "Пока готовилась копия, файл назначения изменился. Выберите другое имя.")
+        if choice == "replace":
+            self._save_to(path, done_cb=done_cb, override=revision)
+            return
+        if choice == "copy":
+            self.save_as(done_cb, suggest_copy=True)
+            return
+        if choice == "reload" and QMessageBox.question(
+                self, "Перечитать файл?", "Несохранённые изменения в этой вкладке будут потеряны.",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
+            window = self.window()
+            try:
+                model = open_model(window, path)
+                if model is not None:
+                    index = window.tabs.indexOf(self)
+                    window.add_tab(model)
+                    window._drop_tab(index)
+                    window.tabs.tabBar().moveTab(window.tabs.currentIndex(), index)
+            except Exception as exc:
+                QMessageBox.warning(window, "Не удалось перечитать файл", str(exc))
+        if done_cb:
+            done_cb(False)
 
-        self._save_to(path, done_cb=after, as_new=True)
-
-    def _save_to(self, path: str, page_ids=None, done_cb=None, as_new=False, quiet=False, extra=None, report_info=False) -> None:
+    def _save_to(self, path: str, page_ids=None, done_cb=None, as_new=False, quiet=False, extra=None,
+                 report_info=False, override=...) -> None:
         if self._saving:
+            if done_cb:
+                done_cb(False)
             return
         opts = {"compress": self.ctx.compress_mode(),
                 "pristine": self.model.is_pristine() and not as_new and path == self.model.path}
@@ -1040,21 +1110,49 @@ class DocTab(QWidget):
             opts.update(extra)
             opts["compress"] = "none"
         if self._has_scan_changes() or opts.get("sheets") or opts.get("optimize"):
-            if os.path.exists(path) and any(src.path and os.path.exists(src.path) and os.path.samefile(path, src.path)
-                                            for src in self.model.sources.values()):
+            if any(fileguard.same_file(path, src.path) for src in self.model.sources.values()):
                 QMessageBox.warning(self, "Сохранение копии", "Выберите другое имя для копии. Оригинал останется без изменений.")
                 if done_cb:
                     done_cb(False)
                 return
         if page_ids is not None or opts.get("optimize") or opts.get("sheets"):
             opts["pristine"] = False
-            if os.path.exists(path) and self.model.path and os.path.exists(self.model.path):
-                if os.path.samefile(path, self.model.path):
-                    QMessageBox.warning(self, "Сохранение копии", "Выберите другое имя, чтобы сохранить исходный файл.")
-                    if done_cb:
-                        done_cb(False)
-                    return
+            if fileguard.same_file(path, self.model.path):
+                QMessageBox.warning(self, "Сохранение копии", "Выберите другое имя, чтобы сохранить исходный файл.")
+                if done_cb:
+                    done_cb(False)
+                return
+        window = self.window()
+        for tab in getattr(window, "tabs_list", lambda: [])():
+            if (fileguard.same_file(tab.print_target, path) or
+                    (tab is not self and (fileguard.same_file(tab.model.path, path)
+                                          or fileguard.same_file(tab.pending_save, path)))):
+                QMessageBox.warning(self, "Файл занят", "Этот файл открыт или сохраняется в другой вкладке. "
+                                    "Выберите другое имя или закройте ту вкладку.")
+                if done_cb:
+                    done_cb(False)
+                return
+        current = fileguard.same_file(path, self.model.path)
+        try:
+            revision = fileguard.revision(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Не удалось проверить файл", str(exc))
+            if done_cb:
+                done_cb(False)
+            return
+        if current and revision != (self.model.disk_revision if override is ... else override):
+            self._conflict(path, done_cb, True)
+            return
+        if os.path.islink(path):
+            path = os.path.realpath(path)
+        guard = {"revision": revision}
+        if current and override is ...:
+            guard["digest"] = self.model.disk_digest
+        if revision and self.ctx.settings.value("save/backup", True, type=bool):
+            guard["backup"] = str(fileguard.backup_path(path))
+        opts["guard"] = guard
         self._saving = True
+        self.pending_save = path
         scans = opts.get("optimize", {}).get("phone_scans") or opts.get("optimize", {}).get("target")
         progress = "Сжимаю сканы в JPEG 2000…" if scans else "Сохраняю…"
         if opts.get("sheets"):
@@ -1075,9 +1173,21 @@ class DocTab(QWidget):
             self._saving = False
             prog.hide()
             prog.deleteLater()
-            if page_ids is None and not opts.get("optimize") and not opts.get("sheets"):
-                self.model.mark_saved(saved_snapshot)
+            self.pending_save = None
+            if res[0] == "changed":
+                self._conflict(path, done_cb, current)
+                return
             info = res[2]
+            if page_ids is None and not opts.get("optimize") and not opts.get("sheets"):
+                if current or as_new:
+                    self.model.disk_revision = info["disk_revision"]
+                    self.model.disk_digest = info["disk_digest"]
+                if as_new:
+                    self.model.path = path
+                    self.model.name = os.path.basename(path)
+                    self.ctx.add_recent(path)
+                    self.titleChanged.emit()
+                self.model.mark_saved(saved_snapshot)
             if not quiet:
                 kb = info["size"] / 1024
                 self.toast(f"Сохранено: {os.path.basename(path)} — {info['pages']} л., "
@@ -1090,6 +1200,7 @@ class DocTab(QWidget):
                     done_cb(True)
 
         def fail(msg):
+            self.pending_save = None
             self._saving = False
             prog.hide()
             prog.deleteLater()
@@ -1105,7 +1216,8 @@ class DocTab(QWidget):
     def optimize_dialog(self) -> None:
         from .optimize_dialog import OptimizeDialog, show_result
         if self.view.editing is not None:
-            self.view.finish_edit(True)
+            if not self.view.finish_edit(True):
+                return
         dlg = OptimizeDialog(self, self)
         accepted = dlg.exec()
         options = dlg.options()
@@ -1132,6 +1244,8 @@ class DocTab(QWidget):
         self._save_to(path, done_cb=report, report_info=True, as_new=True, quiet=True, extra={"optimize": options})
 
     def extract(self, pids) -> None:
+        if self.view.editing is not None and not self.view.finish_edit(True):
+            return
         if not pids:
             return
         base = os.path.splitext(self.model.name)[0]
@@ -1147,6 +1261,8 @@ class DocTab(QWidget):
         self._save_to(path, page_ids=ordered)
 
     def split_doc(self) -> None:
+        if self.view.editing is not None and not self.view.finish_edit(True):
+            return
         dlg = SplitDialog(len(self.model.pages), self)
         accepted = dlg.exec()
         parts = dlg.parts if accepted else []
@@ -1182,7 +1298,8 @@ class DocTab(QWidget):
             self.toast("Дождитесь окончания сохранения")
             return False
         if self.view.editing is not None:
-            self.view.finish_edit(True)
+            if not self.view.finish_edit(True):
+                return False
         if not self.model.dirty:
             return True
         box = QMessageBox(self)

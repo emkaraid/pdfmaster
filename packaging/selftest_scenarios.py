@@ -86,8 +86,8 @@ def pdftotext(p):
     return subprocess.run([exe, p, "-"], capture_output=True, text=True).stdout
 
 
-def open_copy(name):
-    dst = os.path.join(OUT, name)
+def open_copy(name, dest=None):
+    dst = os.path.join(OUT, dest or name)
     shutil.copy(os.path.join(FIX, name), dst)
     t0 = time.perf_counter()
     win.open_paths([dst])
@@ -323,7 +323,7 @@ REAL = os.environ.get("PDFM_REAL")
 
 @scenario("8. Перенос: строка не помещается — абзац переносится по ширине")
 def s8():
-    tab, path, _ = open_copy("act_word.pdf")
+    tab, path, _ = open_copy("act_word.pdf", "act_wrap.pdf")
     view = tab.view
     win.set_mode("edit")
     page = view.items_by_pid[tab.model.pages[0]["id"]]

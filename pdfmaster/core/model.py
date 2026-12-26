@@ -107,6 +107,7 @@ class DocModel:
         self.assets: dict[str, bytes] = {}
         self.main: str | None = None
         self.path: str | None = None
+        self.disk_revision = self.disk_digest = None
         self.name: str = "Без имени.pdf"
         self.pages: list[dict] = []           # {'id','src','idx','rot'}
         self.objs: dict[str, list[dict]] = {}  # page id -> [obj]
@@ -124,7 +125,12 @@ class DocModel:
     def open(cls, path: str, password: str | None = None) -> "DocModel":
         m = cls()
         with open(path, "rb") as f:
+            from .fileguard import stamp
+            m.disk_revision = stamp(os.fstat(f.fileno()))
             data = f.read()
+            if stamp(os.fstat(f.fileno())) != m.disk_revision:
+                raise OSError("Файл изменился при открытии. Откройте его ещё раз.")
+            m.disk_digest = hashlib.sha256(data).hexdigest()
         name = os.path.basename(path)
         if not data.lstrip()[:5].startswith(b"%PDF") and b"%PDF" not in data[:1024]:
             # картинка, открытая как документ

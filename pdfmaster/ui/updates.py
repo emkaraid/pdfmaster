@@ -1,30 +1,30 @@
-"""«Проверить обновления»: только по кнопке пользователя.
-
-Программа сама в сеть не ходит. По нажатию она спрашивает у GitHub последний
-выпуск, и если он новее — скачивает установщик для этой системы в «Загрузки»
-и открывает его.
-"""
+"""Проверка обновлений. Фоновая проверка только уведомляет о новом выпуске."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import urllib.request
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QMessageBox
 
+from ..version import parse, version
 from .progress import JobProgress
 
-from ..version import parse, version
-
 REPO = "emkaraid/pdfmaster"
-API = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES_API = f"https://api.github.com/repos/{REPO}/releases"
+API = f"{RELEASES_API}/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"
+WEEK = 7 * 24 * 60 * 60
 
 
 def _ctx():
@@ -40,11 +40,41 @@ def _asset_suffix() -> str:
 
 
 def _release_info(tag, notes=""):
-    if not isinstance(tag, str) or not re.fullmatch(r"v?\d+\.\d+\.\d+", tag):
+    if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError("Не удалось определить номер выпуска.")
     name = "PDFMaster" + _asset_suffix()
-    return {"version": tag.lstrip("v"), "notes": notes or "",
+    return {"tag": tag, "version": tag.lstrip("v"), "notes": notes or "",
+            "page": f"https://github.com/{REPO}/releases/tag/{tag}",
             "url": f"https://github.com/{REPO}/releases/download/{tag}/{name}", "name": name, "size": 0}
+
+
+def _github_release(url, timeout, ctx):
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                               "User-Agent": "PDFMaster"})
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        if r.geturl() != url:
+            raise ValueError("Неожиданный адрес ответа GitHub.")
+        data = json.loads(r.read())
+    if not isinstance(data, dict):
+        raise ValueError("Нет данных о выпуске")
+    return data
+
+
+def _official_sha256(info, ctx):
+    tag = info["tag"]
+    data = _github_release(f"{RELEASES_API}/tags/{tag}", 10, ctx)
+    if data.get("tag_name") != tag:
+        raise ValueError("GitHub вернул сведения о другом выпуске.")
+    assets = data.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("GitHub не вернул список файлов выпуска.")
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == info["name"]]
+    if len(matches) != 1:
+        raise ValueError(f"Не удалось однозначно определить файл {info['name']} на GitHub.")
+    digest = matches[0].get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        raise ValueError("GitHub не предоставил корректную контрольную сумму SHA-256.")
+    return digest[7:].lower()
 
 
 def fetch_latest(timeout: float = 6.0) -> dict:
@@ -53,12 +83,7 @@ def fetch_latest(timeout: float = 6.0) -> dict:
     for attempt in range(3):
         try:
             if attempt == 1:
-                req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json",
-                                                           "User-Agent": "PDFMaster"})
-                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-                    data = json.loads(r.read())
-                if not isinstance(data, dict):
-                    raise ValueError("Нет данных о выпуске")
+                data = _github_release(API, timeout, ctx)
                 return _release_info(data.get("tag_name"), data.get("body"))
             req = urllib.request.Request(PAGE, method="HEAD", headers={"User-Agent": "PDFMaster"})
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
@@ -73,6 +98,49 @@ def fetch_latest(timeout: float = 6.0) -> dict:
             reason = getattr(exc, "reason", exc)
             if attempt == 2 or isinstance(reason, ssl.SSLCertVerificationError):
                 raise
+
+
+def _download_verified(info, dest_dir, cancel, progress):
+    ctx = _ctx()
+    try:
+        expected = _official_sha256(info, ctx)
+    except Exception as exc:
+        raise ValueError(f"Не удалось подтвердить SHA-256 установщика на GitHub. {exc}") from exc
+    if cancel.is_set():
+        return None
+    dest = os.path.join(dest_dir, info["name"])
+    req = urllib.request.Request(info["url"], headers={"User-Agent": "PDFMaster"})
+    digest = hashlib.sha256()
+    tmp = None
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as r, \
+                tempfile.NamedTemporaryFile(dir=dest_dir, suffix=".part", delete=False) as f:
+            tmp = f.name
+            total = int(r.headers.get("Content-Length") or info["size"] or 0)
+            got = 0
+            while not cancel.is_set():
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                digest.update(chunk)
+                got += len(chunk)
+                progress(got, total)
+        if cancel.is_set():
+            return None
+        if not got or (total and got != total):
+            raise ValueError("Установщик скачан не полностью. Повторите загрузку.")
+        if digest.hexdigest() != expected:
+            raise ValueError("Контрольная сумма SHA-256 не совпала с указанной на GitHub.")
+        os.replace(tmp, dest)
+        tmp = None
+        return dest
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
 
 
 def installed_mac_version():
@@ -91,45 +159,100 @@ class _Bridge(QObject):
     progress = Signal(int, int)
 
 
-class Updater:
+class Updater(QObject):
     def __init__(self, parent):
+        super().__init__()
         self.parent = parent
         self.busy = False
+        self._background = False
+        self._timer = QTimer(self, singleShot=True)
+        self._timer.timeout.connect(self.maybe_check)
+
+    def _weekly_enabled(self):
+        return self.parent.ctx.settings.value("updates/weekly", False, type=bool)
+
+    def maybe_check(self) -> None:
+        self._timer.stop()
+        if not self._weekly_enabled():
+            return
+        settings = self.parent.ctx.settings
+        now = int(time.time())
+        try:
+            last = int(settings.value("updates/last_attempt", 0))
+        except (ValueError, TypeError, OverflowError):
+            last = 0
+        if 0 < last <= now < last + WEEK:
+            self._timer.start((last + WEEK - now) * 1000)
+            return
+        if self.busy:
+            self._timer.start(60_000)
+            return
+        # Ограничиваем и неудачные попытки при частых перезапусках.
+        settings.setValue("updates/last_attempt", now)
+        self._timer.start(WEEK * 1000)
+        self._start_check(background=True)
 
     def check(self) -> None:
         if self.busy:
+            if self._background:
+                self._background = False
+                self.parent.statusBar().showMessage("Проверяю обновления PDFMaster…")
             return
+        self._start_check(background=False)
+
+    def _start_check(self, background) -> None:
+        self._background = background
         self.busy = True
-        self.bridge = _Bridge()
-        self.bridge.done.connect(self._checked)
-        self.parent.statusBar().showMessage("Проверяю обновления PDFMaster…")
+        bridge = self.bridge = _Bridge()
+        bridge.done.connect(self._checked)
+        if not background:
+            self.parent.statusBar().showMessage("Проверяю обновления PDFMaster…")
 
         def work():
             try:
-                self.bridge.done.emit(fetch_latest(), None)
+                bridge.done.emit(fetch_latest(), None)
             except Exception as e:  # нет сети, GitHub недоступен
-                self.bridge.done.emit(None, e)
+                bridge.done.emit(None, e)
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _release_message(self, text, page, detail="", retry=False) -> None:
+        box = QMessageBox(self.parent)
+        box.setWindowTitle("Обновления")
+        box.setText(text)
+        if detail:
+            box.setDetailedText(detail)
+        again = box.addButton("Повторить", QMessageBox.AcceptRole) if retry else None
+        release = box.addButton("Открыть выпуск на GitHub", QMessageBox.ActionRole)
+        later = box.addButton("Позже", QMessageBox.RejectRole)
+        box.setDefaultButton(later)
+        box.exec()
+        if box.clickedButton() is release:
+            if not QDesktopServices.openUrl(QUrl(page)):
+                QMessageBox.warning(self.parent, "Обновления", f"Откройте страницу в браузере:\n{page}")
+        elif retry and box.clickedButton() is again:
+            self.check()
+
     def _checked(self, info, err) -> None:
         self.busy = False
+        if self._background:
+            self._background = False
+            if err is None and self._weekly_enabled():
+                newest = parse(info["version"])
+                if newest > parse(version()) and newest > parse(installed_mac_version() or "0"):
+                    self._release_message(
+                        f"Доступна версия PDFMaster {info['version']}. "
+                        "Чтобы скачать её, выберите «Проверить обновления».",
+                        info["page"], info["notes"])
+            return
         self.parent.statusBar().clearMessage()
         cur = version()
         if err is not None:
-            box = QMessageBox(self.parent)
-            box.setWindowTitle("Обновления")
-            box.setText("Не удалось проверить обновления")
             reason = getattr(err, "reason", err)
             hint = ("GitHub не ответил вовремя." if isinstance(reason, TimeoutError) else
                     "Не удалось получить сведения о выпуске с GitHub.")
-            box.setInformativeText(f"{hint} Можно повторить проверку позже. Установлена версия {cur}.")
-            box.setDetailedText(str(err))
-            retry = box.addButton("Повторить", QMessageBox.AcceptRole)
-            box.addButton("Позже", QMessageBox.RejectRole)
-            box.exec()
-            if box.clickedButton() is retry:
-                self.check()
+            self._release_message(f"Не удалось проверить обновления. {hint}\nУстановлена версия {cur}.",
+                                  PAGE, str(err), retry=True)
             return
         installed = installed_mac_version()
         if installed and parse(installed) > parse(cur) and parse(installed) >= parse(info["version"]):
@@ -141,9 +264,8 @@ class Updater:
             QMessageBox.information(self.parent, "Обновления", f"У вас последняя версия ({cur}).")
             return
         if not info["url"]:
-            QMessageBox.information(self.parent, "Обновления",
-                                    f"Есть версия {info['version']}, но установщика для этой системы в ней нет.\n"
-                                    f"Страница: {PAGE}")
+            self._release_message(f"В выпуске {info['version']} нет установщика для этой системы.",
+                                  info["page"])
             return
         box = QMessageBox(self.parent)
         box.setWindowTitle("Обновления")
@@ -166,10 +288,17 @@ class Updater:
         try:
             os.makedirs(dest_dir, exist_ok=True)
         except OSError as exc:
-            QMessageBox.warning(self.parent, "Обновление", f"Не удалось открыть папку загрузок. {exc}")
+            self._release_message("Не удалось открыть папку загрузок.", info.get("page", PAGE), str(exc))
+            return
+        try:
+            release = _release_info(info.get("tag"))
+        except ValueError:
+            QMessageBox.warning(self.parent, "Обновление", "Сведения о выпуске получены не полностью.")
+            return
+        if any(info.get(k) != release[k] for k in ("name", "url", "version")):
+            self._release_message("Сведения об установщике не соответствуют выпуску.", release["page"])
             return
         self.busy = True
-        dest = os.path.join(dest_dir, info["name"])
         # QProgressDialog.setValue() в модальном режиме обрабатывает события
         # повторно. При быстрой ошибке загрузки Qt мог удалить окно внутри setValue.
         prog = JobProgress(self.parent, "Обновление", "Скачиваю обновление…", cancellable=True)
@@ -181,43 +310,22 @@ class Updater:
             if not cancel.is_set():
                 prog.update_progress(got, total)
 
-        bridge = self.bridge
+        bridge = self.bridge = _Bridge()
         bridge.progress.connect(progress)
-        bridge.done.disconnect()
-        bridge.done.connect(lambda path, err: self._downloaded(prog, cancel.is_set(), path, err))
+        bridge.done.connect(lambda path, err: self._downloaded(
+            prog, cancel.is_set(), path, err, release["page"]))
 
         def work():
             try:
-                req = urllib.request.Request(info["url"], headers={"User-Agent": "PDFMaster"})
-                tmp = dest + ".part"
-                with urllib.request.urlopen(req, timeout=30, context=_ctx()) as r, open(tmp, "wb") as f:
-                    total = int(r.headers.get("Content-Length") or info["size"] or 0)
-                    got = 0
-                    while True:
-                        if cancel.is_set():
-                            raise RuntimeError("отменено")
-                        chunk = r.read(256 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        got += len(chunk)
-                        bridge.progress.emit(got, total)
-                if cancel.is_set():
-                    raise RuntimeError("отменено")
-                if not got or (total and got != total):
-                    raise RuntimeError("Установщик скачан не полностью. Повторите загрузку.")
-                os.replace(tmp, dest)
-                bridge.done.emit(dest, None)
-            except Exception as e:
-                try:
-                    os.unlink(dest + ".part")
-                except OSError:
-                    pass
-                bridge.done.emit(None, e)
+                path = _download_verified(release, dest_dir, cancel, bridge.progress.emit)
+            except Exception as exc:
+                bridge.done.emit(None, exc)
+            else:
+                bridge.done.emit(path, None)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _downloaded(self, prog, canceled, path, err) -> None:
+    def _downloaded(self, prog, canceled, path, err, page) -> None:
         self.busy = False
         prog.hide()
         prog.deleteLater()
@@ -225,15 +333,14 @@ class Updater:
         self.bridge.done.disconnect()
         if canceled:
             return
-        if err is not None:
-            if str(err) != "отменено":
-                QMessageBox.warning(self.parent, "Обновление", f"Не удалось скачать: {err}")
+        if err is not None or not path:
+            self._release_message(f"Установщик не запущен.\n{err}", page)
             return
         if sys.platform.startswith("win"):
             QMessageBox.information(self.parent, "Обновление",
                                     "Установщик скачан. Программа закроется, и откроется установка новой версии.")
             if self.parent.close():
-                os.startfile(path)  # noqa: S606 — пользователь подтвердил установку и закрыл документы
+                os.startfile(path)
         else:
             subprocess.Popen(["open", path])
             QMessageBox.information(self.parent, "Обновление",

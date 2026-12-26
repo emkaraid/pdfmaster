@@ -20,7 +20,13 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
     p.setPen(pen)
     p.setBrush(Qt.NoBrush)
     P = QPointF
-    if name == "open":
+    if name in ("leftpanel", "rightpanel"):
+        p.drawRoundedRect(QRectF(2.5, 4, 19, 16), 2, 2)
+        x = 9 if name == "leftpanel" else 15
+        p.drawLine(P(x, 4), P(x, 20))
+        for y in (8, 12, 16):
+            p.drawPoint(P(6 if x == 9 else 18, y))
+    elif name == "open":
         path = QPainterPath(P(3, 7))
         path.lineTo(3, 19); path.lineTo(19, 19); path.lineTo(21, 10); path.lineTo(7, 10); path.lineTo(5, 15)
         p.drawPath(path)
@@ -181,5 +187,14 @@ def icon(name: str, white: bool = False, on: str | None = None) -> QIcon:
     return ic
 
 
-def clear_cache() -> None:
+def retheme(root, accent):
+    """Пересоздаём также значки уже открытых вкладок и кнопок панелей."""
+    from PySide6.QtGui import QAction
+    from PySide6.QtWidgets import QAbstractButton
+    known = {value.cacheKey(): key for key, value in _cache.items()}
     _cache.clear()
+    for control in [*root.findChildren(QAction), *root.findChildren(QAbstractButton)]:
+        key = known.get(control.icon().cacheKey())
+        if key and not (isinstance(control, QAbstractButton) and control.property("primary")):
+            name, _, on = key
+            control.setIcon(icon(name, on=accent if on else None))

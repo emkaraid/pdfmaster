@@ -181,8 +181,8 @@ class PairDialog(QDialog):
 
 def compare_dialog(tab):
     from .doc_tab import open_model
-    if tab.view.editing is not None:
-        tab.view.finish_edit(True)
+    if tab.view.editing is not None and not tab.view.finish_edit(True):
+        return
     path, _ = QFileDialog.getOpenFileName(tab, "Выберите второй PDF", tab.ctx.last_dir(), "PDF (*.pdf)")
     if not path:
         return

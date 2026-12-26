@@ -5,17 +5,18 @@ import os
 import sys
 
 from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QPalette, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence, QPalette, QPixmap, QIcon
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
                                QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QTabBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from ..core.library import Library
+from ..core.fileguard import same_file
 from ..version import version
 from ..core.model import DocModel
 from ..core.saver import COMPRESS
 from ..render.service import RenderService
-from . import icons, theme
+from . import icons, theme, preferences
 from .doc_tab import OPEN_FILTER, DocTab, open_model
 
 APP_TITLE = "PDFMaster"
@@ -119,19 +120,19 @@ class DropZone(QFrame):
     def __init__(self, win: MainWindow):
         super().__init__()
         self.setObjectName("dropZone")
-        self.setMinimumHeight(170)
+        self.setMinimumHeight(138)
         self.setCursor(Qt.PointingHandCursor)
         self.win = win
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 22, 24, 22)
         lay.setSpacing(6)
-        ic = QLabel()
+        ic = self.symbol = QLabel()
         ic.setAlignment(Qt.AlignCenter)
         ic.setPixmap(icons.icon("open", on=None).pixmap(QSize(34, 34)))
         t = QLabel("Перетащите PDF сюда")
         t.setObjectName("dropTitle")
         t.setAlignment(Qt.AlignCenter)
-        sub = QLabel("или кликните, чтобы выбрать файл · можно сразу несколько — откроются во вкладках")
+        sub = QLabel("Можно выбрать несколько файлов и открыть их во вкладках")
         sub.setObjectName("dropSub")
         sub.setAlignment(Qt.AlignCenter)
         sub.setWordWrap(True)
@@ -168,7 +169,7 @@ class EmptyState(QScrollArea):
         row.addStretch(1)
         card = QFrame()
         card.setObjectName("welcomeCard")
-        card.setMinimumWidth(560)
+        card.setMinimumWidth(600)
         card.setMaximumWidth(640)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(36, 32, 36, 28)
@@ -188,8 +189,7 @@ class EmptyState(QScrollArea):
         tt.setSpacing(2)
         t = QLabel(APP_TITLE)
         t.setObjectName("welcomeTitle")
-        sub = QLabel("Правка PDF прямо на месте: текст, листы, подписи и печати, линейка для чертежей.\n"
-                     "Всё работает на этом Mac, файлы никуда не отправляются.")
+        sub = QLabel("Редактируйте документы, сканы и чертежи. Файлы обрабатываются на этом компьютере.")
         sub.setObjectName("welcomeSub")
         sub.setWordWrap(True)
         line = QHBoxLayout()
@@ -212,13 +212,16 @@ class EmptyState(QScrollArea):
         b.setProperty("primary", True)
         b.setCursor(Qt.PointingHandCursor)
         b.clicked.connect(win.open_dialog)
-        m = QPushButton(icons.icon("merge"), "  Объединить файлы…")
-        m.setCursor(Qt.PointingHandCursor)
-        m.clicked.connect(win.merge_dialog)
-        btns.setSpacing(10)
-        btns.addWidget(b)
-        btns.addWidget(m)
-        btns.addStretch(1)
+        lay.addWidget(b)
+        lay.addSpacing(10)
+        btns.setSpacing(8)
+        for key, label, icon in (("merge", "Объединить", "merge"), ("optimize", "Сжать PDF", "optimize"),
+                                 ("ocr", "Распознать текст", "scan")):
+            button = QPushButton(icons.icon(icon), "  " + label)
+            button.setProperty("quick", True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda _, k=key: self.quick(k))
+            btns.addWidget(button, 1)
         lay.addLayout(btns)
         self.recent_title = QLabel("НЕДАВНИЕ")
         self.recent_title.setProperty("role", "section")
@@ -232,6 +235,31 @@ class EmptyState(QScrollArea):
         row.addStretch(1)
         outer.addLayout(row)
         outer.addStretch(2)
+
+    def quick(self, action):
+        if action == "merge":
+            self.win.merge_dialog()
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Выберите документ", self.win.ctx.last_dir(), OPEN_FILTER)
+        if path:
+            self.win.ctx.set_last_dir(path)
+            tab = self.win.open_paths([path])
+            if tab:
+                tab._page_action(action)
+
+    def _cover(self, button, path):
+        if not path.lower().endswith(".pdf") or not self.win.ctx.settings.value("view/covers", True, type=bool):
+            return
+        from weakref import ref
+        weak = ref(button)
+        def received(result):
+            import shiboken6
+            b = weak()
+            if b is not None and shiboken6.isValid(b) and result[2]:
+                pix = QPixmap()
+                if pix.loadFromData(result[2], "PNG"):
+                    b.setIcon(QIcon(pix))
+        self.win.ctx.service.submit("recent", (path,), priority=300, key=("recent", path), callback=received)
 
     def refresh(self) -> None:
         while self.recent_box.count():
@@ -247,10 +275,13 @@ class EmptyState(QScrollArea):
             if folder.startswith(home):
                 folder = "~" + folder[len(home):]
             b = QPushButton(icons.icon("page"), "")
+            b.setIconSize(QSize(32, 38))
+            self._cover(b, p)
             name = os.path.basename(p)
-            caption = f"{name}    ·  {folder}"
-            if b.fontMetrics().horizontalAdvance(caption) > 414:
-                caption = b.fontMetrics().elidedText(name, Qt.ElideMiddle, 414)
+            caption = b.fontMetrics().elidedText(name, Qt.ElideMiddle, 405)
+            short_folder = os.path.basename(folder)
+            if short_folder and b.fontMetrics().horizontalAdvance(caption + short_folder) < 374:
+                caption += "    ·    " + short_folder
             b.setText("  " + caption.replace("&", "&&"))
             b.setProperty("recent", True)
             b.setToolTip(p)
@@ -263,6 +294,7 @@ class MainWindow(QMainWindow):
     def __init__(self, ctx: AppContext):
         super().__init__()
         self.ctx = ctx
+        self._dark_theme = theme.is_dark()
         self.quitting = False   # выход из программы (⌘Q), а не просто закрытие окна
         theme.apply(QApplication.instance())
         self.setWindowTitle(APP_TITLE)
@@ -297,6 +329,8 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_toolbar()
         self._build_status()
+        self._compact_panels = None
+        self._fit_panels()
         ctx.modeRequested.connect(self.set_mode)
         ctx.organizerRequested.connect(self.show_organizer)
         self.empty.refresh()
@@ -338,6 +372,8 @@ class MainWindow(QMainWindow):
         self.a_optimize = A("Сжать PDF…", lambda: t() and t().optimize_dialog(), QKeySequence("Alt+Ctrl+O"),
                             "optimize", "Сжать PDF и сохранить отдельную копию (⌥⌘O)")
         self.a_print = A("Печать…", self._print, QKeySequence.Print, "print", "Распечатать (⌘P)")
+        self.a_prefs = A("Настройки…", self.preferences, QKeySequence("Ctrl+,"))
+        self.a_prefs.setMenuRole(QAction.PreferencesRole)
         self.a_updates = A("Проверить обновления…", self._check_updates, None)
         self.a_undo = A("Отменить", lambda: t() and t().undo(), QKeySequence.Undo, "undo", "Отменить (⌘Z)")
         self.a_redo = A("Вернуть", lambda: t() and t().redo(), QKeySequence("Shift+Ctrl+Z"), "redo",
@@ -416,6 +452,8 @@ class MainWindow(QMainWindow):
         self.recent_menu = f.addMenu("Открыть недавние")
         self.recent_menu.aboutToShow.connect(self._fill_recent)
         f.addAction(self.a_merge)
+        self.a_previous = self._act("Открыть предыдущую версию…", self.previous_copy)
+        f.addAction(self.a_previous)
         from .recovery import recover
         f.addAction(self._act("Восстановить черновики…", lambda: recover(self, manual=True)))
         f.addSeparator()
@@ -430,6 +468,8 @@ class MainWindow(QMainWindow):
         f.addSeparator()
         f.addAction(self.a_extract)
         f.addAction(self.a_split)
+        f.addSeparator()
+        f.addAction(self.a_prefs)
         e = mb.addMenu("Правка")
         e.addAction(self.a_undo)
         e.addAction(self.a_redo)
@@ -494,7 +534,7 @@ class MainWindow(QMainWindow):
     def _build_toolbar(self) -> None:
         tb = QToolBar("Инструменты")
         tb.setMovable(False)
-        tb.setIconSize(QSize(20, 20))
+        tb.setIconSize(QSize(23, 23))
         tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         tb.setObjectName("main")
         self.addToolBar(Qt.TopToolBarArea, tb)
@@ -559,10 +599,16 @@ class MainWindow(QMainWindow):
         if layout == self._toolbar_layout:
             return
         self._toolbar_layout = layout
+        self.toolbar.setProperty("compact", layout in ("medium", "small"))
+        self.toolbar.setIconSize(QSize(20, 20) if layout in ("medium", "small") else QSize(23, 23))
+        for button in self.toolbar.findChildren(QToolButton):
+            button.style().unpolish(button)
+            button.style().polish(button)
         for a in self._toolbar_buttons:
             compact = layout != "full"
             labelled = (self.a_modes["edit"], self.a_modes["scan"], self.a_modes["addtext"])
-            icon_only = (layout == "small" or (layout == "medium" and a not in labelled)
+            icon_only = ((layout == "small" and (a not in labelled or self.width() < 955))
+                         or (layout == "medium" and a not in labelled)
                          or (compact and a in (self.a_open, self.a_save)))
             w = self.toolbar.widgetForAction(a)
             if w is not None:
@@ -585,6 +631,13 @@ class MainWindow(QMainWindow):
         self.mode_hint.setObjectName("modeHint")
         self.mode_hint.setMinimumWidth(10)
         self.mode_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        for action, icon in ((self.a_thumbs, "leftpanel"), (self.a_side, "rightpanel")):
+            action.setIcon(icons.icon(icon, on=theme.tokens()["accent"]))
+            button = QToolButton()
+            button.setDefaultAction(action)
+            button.setAccessibleName(action.text())
+            button.setToolTip(action.text())
+            ll.addWidget(button)
         ll.addWidget(self.mode_name)
         ll.addWidget(self.mode_hint, 1)
         sb.addWidget(left, 1)
@@ -711,6 +764,7 @@ class MainWindow(QMainWindow):
             t.set_mode(self._current_mode())
             self.show_organizer(t.organizer_shown())
             t.view.schedule_render()
+            preferences.restore_pending(t)
         self._update_actions()
         self._update_mode_hint()
 
@@ -736,19 +790,41 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ открытие
 
+    def previous_copy(self):
+        from ..core.fileguard import backup_path
+        tab = self.tab()
+        if not tab or not tab.model.path:
+            return
+        path = backup_path(tab.model.path)
+        if not path.is_file():
+            QMessageBox.information(self, "Предыдущая версия",
+                                    "Нет резервной копии. Она создаётся перед заменой файла при сохранении.")
+            return
+        try:
+            model = open_model(self, str(path))
+        except Exception as exc:
+            QMessageBox.warning(self, "Не удалось открыть копию", str(exc))
+            return
+        if model:
+            model.path = model.main_source.path = None
+            model.name = os.path.splitext(tab.model.name)[0] + " — предыдущая версия.pdf"
+            self.add_tab(model)
+
     def open_dialog(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Открыть", self.ctx.last_dir(), OPEN_FILTER)
         if paths:
             self.ctx.set_last_dir(paths[0])
             self.open_paths(paths)
 
-    def open_paths(self, paths: list[str]) -> None:
+    def open_paths(self, paths: list[str]) -> DocTab | None:
+        opened = None
         for p in paths:
             p = os.path.abspath(p)
-            already = next((t for t in self.tabs_list() if t.model.path and os.path.exists(t.model.path)
-                            and os.path.exists(p) and os.path.samefile(t.model.path, p)), None)
+            already = next((t for t in self.tabs_list() if same_file(t.model.path, p)
+                            or same_file(t.pending_save, p) or same_file(t.print_target, p)), None)
             if already is not None:
                 self.tabs.setCurrentWidget(already)
+                opened = already
             else:
                 try:
                     m = open_model(self, p)
@@ -757,13 +833,14 @@ class MainWindow(QMainWindow):
                     continue
                 if m is None:
                     continue
-                self.add_tab(m)
+                opened = self.add_tab(m)
                 if m.path:
                     self.ctx.add_recent(m.path)
         if not self.isVisible():
             self.show()
         self.raise_()
         self.activateWindow()
+        return opened
 
     def merge_dialog(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Объединить файлы (порядок можно поменять потом)",
@@ -828,6 +905,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ режимы и состояние
 
     def show_organizer(self, on: bool) -> None:
+        if on and self.tab() and not self.tab().view.finish_edit(True):
+            self.a_organize.setChecked(False)
+            return
         # в режиме «Листы» инструменты листа не подсвечиваем, после выхода — возвращаем прежний
         if on and not getattr(self, "_org_on", False):
             self._mode_before_org = self._current_mode()
@@ -857,8 +937,13 @@ class MainWindow(QMainWindow):
         t = self.tab()
         if t is not None and mode in ("stamp", "measure", "addtext", "edit", "scan") and not self.a_side.isChecked():
             self.a_side.trigger()
+        if self._compact_panels and mode == "select":
+            self.a_side.setChecked(False)
+            self._toggle_side()
         if t is not None and t.mode != mode:
             t.set_mode(mode)
+            if t.mode != mode:
+                self.a_modes[t.mode].setChecked(True)
         self._update_mode_hint()
 
     def _select_all(self) -> None:
@@ -898,6 +983,9 @@ class MainWindow(QMainWindow):
     def _update_actions(self) -> None:
         t = self.tab()
         has = t is not None
+        self.toolbar.setVisible(has)
+        self.statusBar().setVisible(has)
+        self.a_previous.setEnabled(bool(has and t.model.path))
         for a in (self.a_print, self.a_save, self.a_save_as, self.a_close, self.a_copy, self.a_selall, self.a_optimize, self.a_extract, self.a_split, self.a_find,
                   self.a_find_next, self.a_find_prev, self.a_zoom_in, self.a_zoom_out, self.a_zoom_100, self.a_fit_w,
                   self.a_fit_p, self.a_goto, self.a_rot, self.a_rotl, self.a_blank, self.a_insert, self.a_delpages,
@@ -939,6 +1027,17 @@ class MainWindow(QMainWindow):
         if ok:
             t.view.go_to_page(v - 1)
 
+    def _fit_panels(self):
+        layout = self.ctx.settings.value("view/layout", "auto")
+        compact = layout == "compact" or (layout == "auto" and self.width() < 1100)
+        if self._compact_panels == compact:
+            return
+        self._compact_panels = compact
+        self.a_thumbs.setChecked(not compact or self.width() >= 1050)
+        self.a_side.setChecked(not compact or self._current_mode() != "select")
+        self._toggle_thumbs()
+        self._toggle_side()
+
     def _toggle_thumbs(self) -> None:
         for t in self.tabs_list():
             t.thumbs.setVisible(self.a_thumbs.isChecked())
@@ -953,11 +1052,26 @@ class MainWindow(QMainWindow):
             from .printing import print_document
             print_document(t)
 
-    def _check_updates(self) -> None:
+    def preferences(self):
+        dlg = preferences.Preferences(self)
+        if dlg.exec():
+            dlg.store(self.ctx.settings)
+            self.a_compress[self.ctx.compress_mode()].setChecked(True)
+            self._compact_panels = None
+            self._fit_panels()
+            self.empty.refresh()
+            self._update_actions()
+            self.updater().maybe_check()
+        dlg.deleteLater()
+
+    def updater(self):
         if not hasattr(self, "_updater"):
             from .updates import Updater
             self._updater = Updater(self)
-        self._updater.check()
+        return self._updater
+
+    def _check_updates(self) -> None:
+        self.updater().check()
 
     def _about(self) -> None:
         import pymupdf
@@ -1010,32 +1124,46 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, e) -> None:
         super().changeEvent(e)
-        if e.type() in (QEvent.ApplicationPaletteChange, QEvent.ThemeChange) and not getattr(self, "_retheming", False):
-            # светлая/тёмная тема macOS переключилась — перекрасить всё
-            self._retheming = True
-            try:
-                icons.clear_cache()
-                theme.apply(QApplication.instance())
-                acc = theme.tokens()["accent"]
-                for k, a in self.a_modes.items():
-                    a.setIcon(icons.icon(self._mode_icons[k], on=acc))
-                self.a_organize.setIcon(icons.icon("grid", on=acc))
-            finally:
-                self._retheming = False
+        if e.type() in (QEvent.ApplicationPaletteChange, QEvent.ThemeChange, QEvent.PaletteChange):
+            QTimer.singleShot(0, self, self._apply_theme)
+
+    def _apply_theme(self):
+        if self._dark_theme == theme.is_dark() or not hasattr(self, "toolbar"):
+            return
+        self.ctx.dark = self._dark_theme = theme.is_dark()
+        theme.apply(QApplication.instance())
+        icons.retheme(self, theme.tokens()["accent"])
+        self.empty.drop.symbol.setPixmap(icons.icon("open").pixmap(QSize(34, 34)))
+        for tab in self.tabs_list():
+            tab.dark = self._dark_theme
+            tab.view.setBackgroundBrush(theme.color("canvas"))
+            tab.view.viewport().update()
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
         if hasattr(self, "_toolbar_buttons"):
             self._fit_toolbar()
+        if hasattr(self, "_compact_panels"):
+            self._fit_panels()
         if self.toast.isVisible():
             self.toast.move((self.width() - self.toast.width()) // 2, self.height() - self.toast.height() - 42)
 
     def closeEvent(self, e) -> None:
-        for t in self.tabs_list():
+        active = self.tab()
+        tabs = self.tabs_list()
+        entries = [getattr(t, "resume_position", None) or preferences.position(t) for t in tabs]
+        for t in tabs:
             self.tabs.setCurrentWidget(t)
             if not t.can_close():
                 e.ignore()
                 return
+        if tabs or self.isVisible():
+            for i, t in enumerate(tabs):
+                if entries[i] and t.model.path:
+                    entries[i]["path"] = t.model.path
+                else:
+                    entries[i] = preferences.position(t)
+            preferences.remember(self, active.model.path if active else None, entries)
         for tab in self.tabs_list():
             tab.draft.clear()
         self.ctx.settings.setValue("geometry", self.saveGeometry())

@@ -37,7 +37,12 @@ jobs:
       - name: Сборка .app
         run: |
           pyinstaller --noconfirm --log-level WARN --distpath dist --workpath build/pyinstaller packaging/pdfmaster.spec
-          codesign --force --deep --sign - "dist/PDFMaster.app"
+      - name: Подпись приложения
+        env:
+          MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}
+          MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+          MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+        run: bash packaging/sign_macos.sh
       - name: Проверка собранной программы
         env:
           QT_QPA_PLATFORM: offscreen
@@ -82,6 +87,12 @@ jobs:
           path: tests/fixtures
       - name: Сборка
         run: pyinstaller --noconfirm --log-level WARN --distpath dist --workpath build/pyinstaller packaging/pdfmaster_win.spec
+      - name: Подпись программы
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX: ${{ secrets.WINDOWS_SIGN_PFX }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: ./packaging/windows/sign.ps1 -Path dist/PDFMaster/PDFMaster.exe
       - name: Проверка собранной программы
         shell: pwsh
         env:
@@ -101,6 +112,23 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
           & $iscc "/DAppVersion=$ver" packaging\windows\installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Подпись и проверка установки
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX: ${{ secrets.WINDOWS_SIGN_PFX }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          QT_QPA_PLATFORM: offscreen
+          PDFM_SELFTEST_SHOT: ${{ runner.temp }}\installed.png
+          PDFM_SETTINGS: ${{ runner.temp }}\installed.ini
+          PDFM_SUPPORT_DIR: ${{ runner.temp }}\installed-support
+        run: |
+          $setup = "dist/PDFMaster-windows-setup.exe"
+          ./packaging/windows/sign.ps1 -Path $setup
+          $dest = "$env:RUNNER_TEMP\InstalledPDFMaster"
+          $installer = Start-Process $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dest`"" -PassThru -Wait
+          if ($installer.ExitCode -ne 0) { throw "Installation failed" }
+          $app = Start-Process "$dest\PDFMaster.exe" -ArgumentList "`"$PWD\tests\fixtures\act_word.pdf`"" -PassThru -Wait
+          if ($app.ExitCode -ne 0 -or -not (Select-String -Path "$env:PDFM_SELFTEST_SHOT.txt" -Pattern "ready=True .*ocr=True" -Quiet)) { throw "Installed app failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -120,6 +148,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          test "v$(cat pdfmaster/resources/VERSION)" = "$GITHUB_REF_NAME"
           # копии под прежними именами: по ним обновляются версии до 1.2 и работают старые ссылки
           cp out/mac/PDFMaster-mac.dmg out/mac/PDF-masterskaya-mac.dmg
           cp out/windows/PDFMaster-windows-setup.exe out/windows/PDF-masterskaya-windows-setup.exe
