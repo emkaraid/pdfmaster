@@ -13,6 +13,22 @@ def rotate(tab):
     tab.model.rotate_pages([tab.model.pages[0]["id"]])
 
 
+def test_revision_roundtrip(tmp_path, fx):
+    from pdfmaster.core.model import DocModel
+    target = tmp_path / "Акт с пробелами.pdf"
+    original = Path(fx["act"]).read_bytes()
+    target.write_bytes(original)
+    model = DocModel.open(str(target))
+    guard = {"revision": model.disk_revision, "digest": model.disk_digest}
+    for data in (Path(fx["pages"]).read_bytes(), original):
+        assert guard["revision"] == fileguard.revision(target)
+        with target.open("rb") as src:
+            assert guard["revision"] == fileguard.stamp(os.fstat(src.fileno()))
+        info = saver.write_atomic(str(target), lambda p: Path(p).write_bytes(data), guard)
+        assert target.read_bytes() == data
+        guard = {"revision": info["disk_revision"], "digest": info["disk_digest"]}
+
+
 def test_late_external_write_and_disappearing_file(tmp_path, fx):
     target = tmp_path / "existing.pdf"
     original = Path(fx["act"]).read_bytes()
@@ -39,7 +55,11 @@ def test_external_change(ui, tmp_path, fx, monkeypatch, choice):  # noqa: F811
     changed = Path(fx["pages"]).read_bytes()
     Path(path).write_bytes(changed)
     copy = str(tmp_path / "mine.pdf")
-    monkeypatch.setattr(tab, "_conflict_choice", lambda p: choice)
+    conflicts = []
+    def choose(path):
+        conflicts.append(path)
+        return choice if len(conflicts) == 1 else "cancel"
+    monkeypatch.setattr(tab, "_conflict_choice", choose)
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (copy, ""))
     monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
     results = []
@@ -62,6 +82,7 @@ def test_external_change(ui, tmp_path, fx, monkeypatch, choice):  # noqa: F811
         save(app, tab)
         win.previous_copy()
         assert win.tab().model.path is None and win.tab().model.main_source.doc[0].rotation == 90
+    assert conflicts == [path]
 
 
 def test_conflicting_tabs_and_inflight(ui, tmp_path, fx, monkeypatch):  # noqa: F811

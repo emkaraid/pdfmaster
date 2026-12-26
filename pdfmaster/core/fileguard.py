@@ -24,6 +24,12 @@ def stamp(stat):
 
 def revision(path):
     try:
+        # На Windows stat по имени и fstat по дескриптору могут по-разному
+        # представлять идентификатор файла. Вся цепочка чтения, проверки
+        # и повторного сохранения должна сравнивать одинаковые данные.
+        if os.name == "nt":
+            with open(path, "rb") as src:
+                return stamp(os.fstat(src.fileno()))
         return stamp(os.stat(path))
     except FileNotFoundError:
         return None
