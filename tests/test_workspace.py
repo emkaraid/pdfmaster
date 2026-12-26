@@ -12,19 +12,31 @@ def test_restore_tabs_and_position(app, window, fx):  # noqa: F811
     win.open_paths([fx["act"], fx["pages"]])
     pump(app)
     tab = win.tab()
+    path = tab.model.path
     tab.view.set_zoom(1.32)
     tab.view.go_to_page(3)
     pump(app)
     entries = [preferences.position(t) for t in win.tabs_list()]
+    assert entries[-1]["page"] == 3 and entries[-1]["zoom"] == 1.32
     preferences.remember(win, tab.model.path, entries)
     while win.tabs.count():
         win.close_tab(0)
     preferences.resume(win)
-    pump(app)
     assert len(win.tabs_list()) == 2
+    assert win.tab().model.path == path
+    # Восстановление позиции запускается после первой раскладки через два
+    # события Qt. На загруженной машине один проход может занять больше 200 мс.
+    assert pump(app, until=lambda: win.tab().resume_position is None, timeout=3)
+    pump(app)
     assert win.tab().view.current_page() == 3
     assert win.tab().view.zoom == 1.32
-    assert win.tab().model.path == tab.model.path
+    win.tabs.setCurrentIndex(0)
+    assert pump(app, until=lambda: win.tab().resume_position is None, timeout=3)
+    win.tabs.setCurrentIndex(1)
+    pump(app)
+    assert win.tab().model.path == path
+    assert win.tab().view.current_page() == 3
+    assert win.tab().view.zoom == 1.32
 
 
 def test_preferences_and_start_actions(app, window, fx, monkeypatch):  # noqa: F811
