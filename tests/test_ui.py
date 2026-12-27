@@ -228,7 +228,10 @@ def test_ui_stamp_place_move_resize(ui, fx, tmp_path):
 def test_ui_pages_and_search(ui, fx, tmp_path):
     app, ctx, win = ui
     tab, path = open_copy(app, win, fx["pages"], tmp_path)
+    if not win.a_thumbs.isChecked():
+        win.a_thumbs.trigger()
     th = tab.thumbs
+    assert th.isVisible()
     th.item(1).setSelected(True)
     th.item(2).setSelected(True)
     win.a_rot.trigger()
@@ -377,7 +380,7 @@ def test_ui_ruler_on_plan(ui, tmp_path):
     assert f"{expect:.2f}".replace(".", ",") in fitz.open(out)[0].get_text()
 
 
-def test_ui_ruler_relabels_when_scale_arrives(ui, tmp_path):
+def test_ui_ruler_relabels_when_scale_arrives(ui, tmp_path, monkeypatch):
     """Измерение, сделанное до прихода масштаба листа, пересчитывается в метры
     (14.10.2026: на большом чертеже подписи оставались «155,6 мм»)."""
     from PySide6.QtWidgets import QGraphicsSimpleTextItem
@@ -386,6 +389,18 @@ def test_ui_ruler_relabels_when_scale_arrives(ui, tmp_path):
     d, p = _page_with_vp(0.17639)
     src = tmp_path / "plan2.pdf"
     d.save(src)
+    # Масштаб запрашивается уже при входе в режим. Задерживаем ответ
+    # реального обработчика до первого замера независимо от скорости машины.
+    original_submit = ctx.service.submit
+    pending = []
+
+    def delayed_submit(kind, args, **kw):
+        if kind == "scale":
+            deliver = kw["callback"]
+            kw["callback"] = lambda data: pending.append((deliver, data))
+        return original_submit(kind, args, **kw)
+
+    monkeypatch.setattr(ctx.service, "submit", delayed_submit)
     win.open_paths([str(src)])
     tab = win.tab()
     view = tab.view
@@ -397,7 +412,10 @@ def test_ui_ruler_relabels_when_scale_arrives(ui, tmp_path):
     tool.finish()                                   # масштаба ещё нет — на бумаге
     assert tab.side.measure.result.text().endswith("мм")
     tool._ensure_snap(page)
-    assert pump(app, until=lambda: page.pid in tool.vps)
+    assert pump(app, until=lambda: pending)
+    deliver, data = pending.pop()
+    deliver(data)
+    assert page.pid in tool.vps
     want = f"{300 * 25.4 / 72 * 0.5:.2f} м".replace(".", ",")
     assert tab.side.measure.result.text() == want
     texts = [it.text() for it in tool.done[-1]["items"] if isinstance(it, QGraphicsSimpleTextItem)]

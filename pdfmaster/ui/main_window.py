@@ -86,24 +86,72 @@ class AppContext(QObject):
         self.settings.setValue("recent", r[:12])
 
 
-class Toast(QLabel):
+class Toast(QFrame):
     def __init__(self, parent):
         super().__init__(parent)
-        self.setStyleSheet("QLabel { background: rgba(29,35,48,0.92); color: white; padding: 9px 16px;"
-                           " border-radius: 9px; font-size: 13px; }")
-        self.setWordWrap(True)
+        self.setObjectName("toast")
+        self.setStyleSheet(
+            "QFrame#toast { background: #232C3B; border-radius: 12px; }"
+            "QFrame#toast QLabel { background: transparent; color: white; font-size: 13px; }"
+            "QFrame#toast QPushButton { color: white; font-weight: 600; border: 0;"
+            " background: rgba(255,255,255,0.17); border-radius: 7px; padding: 6px 12px; }"
+            "QFrame#toast QPushButton:hover { background: rgba(255,255,255,0.28); }")
+        row = QHBoxLayout(self)
+        row.setSpacing(18)
+        row.setContentsMargins(17, 9, 10, 9)
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        self.message.setTextFormat(Qt.PlainText)
+        row.addWidget(self.message, 1)
+        self.undo_button = QPushButton("Вернуть")
+        self.undo_button.setFocusPolicy(Qt.NoFocus)
+        self.undo_button.setCursor(Qt.PointingHandCursor)
+        self.undo_button.clicked.connect(self._undo)
+        row.addWidget(self.undo_button)
+        self.undo_target = None
         self.hide()
         self._t = QTimer(self, singleShot=True, timeout=self.hide)
 
-    def show_msg(self, msg: str, ms: int = 3200) -> None:
-        self.setText(msg)
-        # ширина — по тексту (не уже), но не больше 70 % окна; высота — по переносу
-        fm = self.fontMetrics()
-        w = min(int(self.parent().width() * 0.7), fm.horizontalAdvance(msg) + 40)
-        self.setFixedWidth(max(160, w))
-        self.setFixedHeight(self.heightForWidth(self.width()) if self.hasHeightForWidth() else self.sizeHint().height())
+    def show_undo(self, count):
+        tab = self.parent().tab()
+        if self.sender() is tab and tab:
+            self.show_msg(f"Удалено листов: {count}", 6000, (id(tab), id(tab.model.history_snapshot())))
+
+    def can_restore(self, tab):
+        return bool(tab and tab.view.editing is None and tab.model.can_undo() and
+                    self.undo_target == (id(tab), id(tab.model.history_snapshot())))
+
+    def _undo(self):
+        tab = self.parent().tab()
+        valid = self.can_restore(tab)
+        self.hide()
+        if valid:
+            tab.undo()
+
+    def hideEvent(self, e):
+        self.undo_target = None
+        super().hideEvent(e)
+
+    def show_msg(self, msg: str, ms: int = 3200, target=None) -> None:
+        self.undo_target = target
+        self.undo_button.setVisible(target is not None)
+        self.message.setText(msg)
+        self.ensurePolished()
+        extra = self.undo_button.sizeHint().width() + 18 if target else 0
+        fm = self.message.fontMetrics()
+        w = min(int(self.parent().width() * 0.7), fm.horizontalAdvance(msg) + 40 + extra)
+        self.setFixedWidth(max(168, w))
+        self.setFixedHeight(max(42, self.layout().heightForWidth(self.width()), self.layout().minimumSize().height()))
         p = self.parent()
-        self.move((p.width() - self.width()) // 2, p.height() - self.height() - 42)
+        y = p.height() - self.height() - p.statusBar().height() - 14
+        tab = p.tab()
+        if tab and tab.view.editing is not None:
+            view = tab.view
+            editor = view.editing.editor
+            pos = view.mapFromScene(editor.sceneBoundingRect().center())
+            if view.viewport().mapTo(p, pos).y() >= y - 45:
+                y = view.viewport().mapTo(p, view.viewport().rect().topLeft()).y() + 14
+        self.move((p.width() - self.width()) // 2, y)
         self.raise_()
         self.show()
         self._t.start(ms)
@@ -291,7 +339,9 @@ class MainWindow(QMainWindow):
         self.ctx = ctx
         self._dark_theme = theme.is_dark()
         self.quitting = False   # выход из программы (⌘Q), а не просто закрытие окна
-        theme.apply(QApplication.instance())
+        saved = ctx.settings.value("view/workspace", theme.DEFAULT_WORKSPACE, type=str)
+        self.workspace = saved if saved in theme.WORKSPACES else theme.DEFAULT_WORKSPACE
+        theme.apply(QApplication.instance(), self.workspace)
         self.setWindowTitle(APP_TITLE)
         self.setUnifiedTitleAndToolBarOnMac(False)
         self.setAcceptDrops(True)
@@ -325,6 +375,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_status()
         self._compact_panels = None
+        self._temporary_side = False
         self._fit_panels()
         ctx.modeRequested.connect(self.set_mode)
         ctx.organizerRequested.connect(self.show_organizer)
@@ -393,6 +444,15 @@ class MainWindow(QMainWindow):
         self.a_thumbs.setChecked(True)
         self.a_side = A("Панель свойств", self._toggle_side, QKeySequence("Alt+Ctrl+2"), checkable=True)
         self.a_side.setChecked(True)
+        self.a_reading = A("Режим чтения", self._reading, "Ctrl+Shift+H", "reading",
+                           "Скрыть панели для чтения (⇧⌘H). Esc — выйти", checkable=True)
+        self.workspace_group = QActionGroup(self)
+        self.a_workspaces = {}
+        for key, name in theme.WORKSPACES.items():
+            action = A(name, lambda checked, k=key: self.set_workspace(k), checkable=True)
+            self.workspace_group.addAction(action)
+            action.setChecked(self.workspace == key)
+            self.a_workspaces[key] = action
         self._mode_icons: dict[str, str] = {}
         self.mode_group = QActionGroup(self)
         self.mode_group.setExclusive(True)
@@ -485,6 +545,9 @@ class MainWindow(QMainWindow):
         v.addSeparator()
         v.addAction(self.a_thumbs)
         v.addAction(self.a_side)
+        v.addAction(self.a_reading)
+        self.workspace_menu = v.addMenu("Оформление")
+        self.workspace_menu.addActions(list(self.a_workspaces.values()))
         tm = mb.addMenu("Инструменты")
         for a in self.a_modes.values():
             tm.addAction(a)
@@ -545,6 +608,7 @@ class MainWindow(QMainWindow):
             cm.addAction(a)
         w = tb.widgetForAction(self.a_save)
         if w is not None:
+            w.setObjectName("saveButton")
             w.setMenu(sm)
             w.setPopupMode(QToolButton.MenuButtonPopup)
         self.save_menu = sm
@@ -553,7 +617,14 @@ class MainWindow(QMainWindow):
         for a in self.a_modes.values():
             tb.addAction(a)
         tb.addAction(self.a_organize)
-        tb.addSeparator()
+        self._mode_end = tb.addSeparator()
+        self._in_top = True
+        self.tools_rail = QToolBar("Инструменты документа")
+        self.tools_rail.setObjectName("toolsRail")
+        self.tools_rail.setMovable(False)
+        self.tools_rail.setIconSize(QSize(22, 22))
+        self.addToolBar(Qt.LeftToolBarArea, self.tools_rail)
+        self.tools_rail.hide()
         tb.addWidget(self._pill(self.a_undo, self.a_redo))
         gap = QWidget()
         gap.setFixedWidth(8)
@@ -588,30 +659,89 @@ class MainWindow(QMainWindow):
         self._toolbar_layout = None
         self._fit_toolbar()
 
+    def set_workspace(self, key: str) -> None:
+        if key not in theme.WORKSPACES or key == self.workspace:
+            return
+        self.workspace = key
+        self.ctx.settings.setValue("view/workspace", key)
+        self.a_workspaces[key].setChecked(True)
+        self.picker.setText(theme.WORKSPACES[key])
+        self._compact_panels = None
+        self._apply_theme(force=True)
+        self._fit_panels()
+        self._update_actions()
+
+    def _reading(self, on: bool):
+        tab = self.tab()
+        if on and (tab is None or tab.organizer_shown() or not tab.view.finish_edit(True)):
+            self.a_reading.setChecked(False)
+            return
+        if on:
+            tab.view.select(None)
+            tab.view._clear_tsel()
+        if on and tab.mode != "select":
+            self.set_mode("select")
+        self.a_reading.setChecked(on)
+        self._toggle_thumbs()
+        self._toggle_side()
+        self._update_actions()
+        self._update_mode_hint()
+        if tab is not None:
+            tab.view.setFocus()
+
     def _fit_toolbar(self) -> None:
         layout = ("mini" if self.width() < 955 else "small" if self.width() < 1050 else "medium" if self.width() < 1185
                   else "compact" if self.width() < 1330 else "full")
-        if layout == self._toolbar_layout:
+        top = self.workspace == "studio"
+        wide = self.workspace == "plan" and self.width() >= 1050
+        small = self.height() < 620
+        state = (self.workspace, layout, wide, small)
+        if state == self._toolbar_layout:
             return
-        self._toolbar_layout = layout
-        self.toolbar.setProperty("compact", layout in ("medium", "small", "mini"))
-        self.toolbar.setIconSize(QSize(20, 20) if layout in ("medium", "small", "mini") else QSize(23, 23))
-        for button in self.toolbar.findChildren(QToolButton):
-            button.style().unpolish(button)
-            button.style().polish(button)
+        self._toolbar_layout = state
+        rail = self.tools_rail
+        if self._in_top != top:
+            self._in_top = top
+            for action in (*self.a_modes.values(), self.a_organize):
+                if top:
+                    rail.removeAction(action)
+                    self.toolbar.insertAction(self._mode_end, action)
+                else:
+                    self.toolbar.removeAction(action)
+                    rail.addAction(action)
+            self._mode_end.setVisible(top)
+        rail.setProperty("wide", wide)
+        rail.setProperty("small", small)
+        rail.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if wide else Qt.ToolButtonIconOnly)
+        for action in rail.actions():
+            b = rail.widgetForAction(action)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setMinimumWidth(118 if wide else 36)
+        compact_bar = layout in ("medium", "small", "mini") if top else layout == "mini"
+        self.toolbar.setProperty("compact", compact_bar)
+        self.toolbar.setProperty("flat", not top and not compact_bar)
+        self.toolbar.setProperty("mini", layout == "mini" and top)
+        self.toolbar.setIconSize(QSize(20, 20) if compact_bar or not top else QSize(23, 23))
+        for bar in (rail, self.toolbar):
+            for button in (bar, *bar.findChildren(QToolButton)):
+                button.style().unpolish(button)
+                button.style().polish(button)
+                button.updateGeometry()
         for a in self._toolbar_buttons:
             compact = layout != "full"
             labelled = (self.a_modes["edit"], self.a_modes["scan"], self.a_modes["addtext"])
-            icon_only = (layout == "mini" or (layout == "small" and a not in labelled)
-                         or (layout == "medium" and a not in labelled)
+            icon_only = ((compact_bar and a not in labelled)
                          or (compact and a in (self.a_open, self.a_save)))
             w = self.toolbar.widgetForAction(a)
             if w is not None:
-                w.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
+                if not top:
+                    icon_only = layout == "mini" and a in (self.a_open, self.a_save)
+                text_style = Qt.ToolButtonTextUnderIcon if top else Qt.ToolButtonTextBesideIcon
+                w.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else text_style)
                 w.setCursor(Qt.PointingHandCursor)
                 w.ensurePolished()
                 label_width = 22 if icon_only else w.fontMetrics().horizontalAdvance(a.iconText())
-                padding = 12 if layout == "mini" else 18
+                padding = 9 if layout == "mini" else 18
                 w.setMinimumWidth(label_width + padding + (14 if a is self.a_save else 0))
 
     def _build_status(self) -> None:
@@ -634,6 +764,25 @@ class MainWindow(QMainWindow):
             button.setAccessibleName(action.text())
             button.setToolTip(action.text())
             ll.addWidget(button)
+        self.read_button = QToolButton()
+        self.read_button.setObjectName("reading")
+        self.read_button.setDefaultAction(self.a_reading)
+        ll.addWidget(self.read_button)
+        self.picker = QToolButton()
+        self.picker.setObjectName("workspacePicker")
+        self.picker.setAccessibleName("Оформление")
+        # На macOS для кнопки нужна отдельная копия меню вне системной строки.
+        from PySide6.QtWidgets import QMenu
+        picker_menu = QMenu(self.picker)
+        picker_menu.addActions(list(self.a_workspaces.values()))
+        self.picker.setMenu(picker_menu)
+        self.picker.setPopupMode(QToolButton.InstantPopup)
+        self.picker.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.picker.setIcon(icons.icon("layout"))
+        self.picker.setText(theme.WORKSPACES[self.workspace])
+        self.picker.setToolTip("Выбрать оформление и расположение инструментов")
+        self.picker.setCursor(Qt.PointingHandCursor)
+        ll.addWidget(self.picker)
         ll.addWidget(self.mode_name)
         ll.addWidget(self.mode_hint, 1)
         sb.addWidget(left, 1)
@@ -683,6 +832,11 @@ class MainWindow(QMainWindow):
             self.mode_hint.setToolTip("")
             self.mode_hint.setText("")
             return
+        if self.a_reading.isChecked():
+            self.mode_name.setText("Чтение")
+            self.mode_hint.setToolTip("Esc — вернуть панели")
+            self.mode_hint.setText("Esc — вернуть панели")
+            return
         key = "organize" if self.a_organize.isChecked() else self._current_mode()
         name, hint = MODE_HINTS.get(key, ("", ""))
         self.mode_name.setText(name)
@@ -706,6 +860,8 @@ class MainWindow(QMainWindow):
         t.titleChanged.connect(lambda t=t: self._update_tab_title(t))
         t.stateChanged.connect(self._update_actions)
         t.toastRequested.connect(self.toast.show_msg)
+        t.pagesDeleted.connect(self.toast.show_undo)
+        t.view.exitReading.connect(lambda: self.a_reading.isChecked() and self._reading(False))
         t.view.currentPageChanged.connect(lambda *_: self._update_page_box())
         t.thumbs.setVisible(self.a_thumbs.isChecked())
         t.side.setVisible(self.a_side.isChecked())
@@ -748,6 +904,8 @@ class MainWindow(QMainWindow):
             self.setWindowFilePath(t.model.path or "")
 
     def _tab_changed(self, i: int) -> None:
+        if self.a_reading.isChecked():
+            self._reading(False)
         t = self.tab()
         if t is None:
             self.setWindowFilePath("")
@@ -758,8 +916,14 @@ class MainWindow(QMainWindow):
             self.empty.refresh()
         else:
             self._update_tab_title(t)
-            t.set_mode(self._current_mode())
+            if t.view.editing is None:
+                t.set_mode(self._current_mode())
             self.show_organizer(t.organizer_shown())
+            if t.view.editing is not None:
+                # Вкладка хранит незавершённый ввод, в том числе не прошедший проверку.
+                self.a_modes[t.mode].setChecked(True)
+                self._show_tool_panel(t.mode)
+                t.view.setFocus()
             t.view.schedule_render()
             preferences.restore_pending(t)
         self._update_actions()
@@ -902,6 +1066,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ режимы и состояние
 
     def show_organizer(self, on: bool) -> None:
+        if on and self.a_reading.isChecked():
+            self._reading(False)
         if on and self.tab() and not self.tab().view.finish_edit(True):
             self.a_organize.setChecked(False)
             return
@@ -926,22 +1092,31 @@ class MainWindow(QMainWindow):
         self._update_mode_hint()
 
     def set_mode(self, mode: str) -> None:
+        if mode != "select" and self.a_reading.isChecked():
+            self._reading(False)
         if self.a_organize.isChecked():
             self.show_organizer(False)
         a = self.a_modes.get(mode)
         if a and not a.isChecked():
             a.setChecked(True)
         t = self.tab()
-        if t is not None and mode in ("stamp", "measure", "addtext", "edit", "scan") and not self.a_side.isChecked():
-            self.a_side.trigger()
-        if self._compact_panels and mode == "select":
-            self.a_side.setChecked(False)
-            self._toggle_side()
         if t is not None and t.mode != mode:
             t.set_mode(mode)
             if t.mode != mode:
                 self.a_modes[t.mode].setChecked(True)
+        if t is not None:
+            self._show_tool_panel(t.mode)
         self._update_mode_hint()
+
+    def _show_tool_panel(self, mode):
+        if mode == "select":
+            self._temporary_side = False
+            show = self._default_side()
+        else:
+            show = True
+            self._temporary_side = True
+        self.a_side.setChecked(show)
+        self._toggle_side()
 
     def _select_all(self) -> None:
         t = self.tab()
@@ -980,7 +1155,15 @@ class MainWindow(QMainWindow):
     def _update_actions(self) -> None:
         t = self.tab()
         has = t is not None
-        self.toolbar.setVisible(has)
+        if self.toast.undo_target and not self.toast.can_restore(t):
+            self.toast.hide()
+        reading = self.a_reading.isChecked()
+        self.toolbar.setVisible(has and not reading)
+        self.tools_rail.setVisible(has and not reading and self.workspace != "studio")
+        self.tabs.tabBar().setVisible(not reading)
+        self.a_reading.setEnabled(has and not t.organizer_shown())
+        self.a_thumbs.setEnabled(not reading)
+        self.a_side.setEnabled(not reading)
         self.statusBar().setVisible(has)
         self.a_previous.setEnabled(bool(has and t.model.path))
         for a in (self.a_print, self.a_save, self.a_save_as, self.a_close, self.a_copy, self.a_selall, self.a_optimize, self.a_extract, self.a_split, self.a_find,
@@ -988,6 +1171,10 @@ class MainWindow(QMainWindow):
                   self.a_fit_p, self.a_goto, self.a_rot, self.a_rotl, self.a_blank, self.a_insert, self.a_delpages,
                   self.a_delete, self.a_organize, *self.sheet_actions, *self.a_modes.values()):
             a.setEnabled(has)
+        if has and t.organizer_shown():
+            selected = t.organizer.grid.selectionModel().hasSelection()
+            for a in (self.a_extract, self.a_delpages, self.a_rot, self.a_rotl, self.a_delete):
+                a.setEnabled(selected)
         self.a_selall.setText("Выделить все листы" if has and t.organizer_shown() else "Выделить весь текст листа")
         viewing = has and not t.organizer_shown()
         for a in (self.a_zoom_in, self.a_zoom_out, self.a_zoom_100, self.a_fit_w, self.a_fit_p, self.a_goto):
@@ -1024,26 +1211,38 @@ class MainWindow(QMainWindow):
         if ok:
             t.view.go_to_page(v - 1)
 
+    def _default_side(self):
+        auto_hide = self.workspace == "focus" and self.ctx.settings.value("view/layout", "auto") == "auto"
+        return self.ctx.settings.value("view/side", not self._compact_panels and not auto_hide, type=bool)
+
     def _fit_panels(self):
         layout = self.ctx.settings.value("view/layout", "auto")
         compact = layout == "compact" or (layout == "auto" and self.width() < 1100)
-        show_thumbs = not compact or self.width() >= 1050
+        show_thumbs = layout == "full" or (layout == "auto" and self.width() >= 1050 and self.workspace != "plan")
         if self._compact_panels == compact and self._auto_thumbs == show_thumbs:
             return
         self._auto_thumbs = show_thumbs
         self._compact_panels = compact
-        self.a_thumbs.setChecked(show_thumbs)
-        self.a_side.setChecked(not compact or self._current_mode() != "select")
+        self.a_thumbs.setChecked(self.ctx.settings.value("view/thumbs", show_thumbs, type=bool))
+        self.a_side.setChecked(self._temporary_side or self._default_side())
         self._toggle_thumbs()
         self._toggle_side()
 
-    def _toggle_thumbs(self) -> None:
+    def _toggle_thumbs(self, checked=None) -> None:
+        if checked is not None:
+            self.ctx.settings.setValue("view/thumbs", checked)
+        show = self.a_thumbs.isChecked() and not self.a_reading.isChecked()
         for t in self.tabs_list():
-            t.thumbs.setVisible(self.a_thumbs.isChecked())
+            if not show:
+                t.thumbs.clearSelection()
+            t.thumbs.setVisible(show)
 
-    def _toggle_side(self) -> None:
+    def _toggle_side(self, checked=None) -> None:
+        if checked is not None:
+            self._temporary_side = False
+            self.ctx.settings.setValue("view/side", checked)
         for t in self.tabs_list():
-            t.side.setVisible(self.a_side.isChecked())
+            t.side.setVisible(self.a_side.isChecked() and not self.a_reading.isChecked())
 
     def _print(self) -> None:
         t = self.tab()
@@ -1126,16 +1325,20 @@ class MainWindow(QMainWindow):
         if e.type() in (QEvent.ApplicationPaletteChange, QEvent.ThemeChange, QEvent.PaletteChange):
             QTimer.singleShot(0, self, self._apply_theme)
 
-    def _apply_theme(self):
-        if self._dark_theme == theme.is_dark() or not hasattr(self, "toolbar"):
+    def _apply_theme(self, force=False):
+        if not hasattr(self, "toolbar") or (not force and self._dark_theme == theme.is_dark()):
             return
         self.ctx.dark = self._dark_theme = theme.is_dark()
-        theme.apply(QApplication.instance())
+        theme.apply(QApplication.instance(), self.workspace)
+        self._toolbar_layout = None
+        self._fit_toolbar()
         icons.retheme(self, theme.tokens()["accent"])
         self.empty.drop.symbol.setPixmap(icons.icon("open").pixmap(QSize(34, 34)))
         for tab in self.tabs_list():
             tab.dark = self._dark_theme
             tab.view.setBackgroundBrush(theme.color("canvas"))
+            tab.thumbs.viewport().update()
+            tab.organizer.grid.viewport().update()
             tab.view.viewport().update()
 
     def resizeEvent(self, e) -> None:
@@ -1145,7 +1348,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_compact_panels"):
             self._fit_panels()
         if self.toast.isVisible():
-            self.toast.move((self.width() - self.toast.width()) // 2, self.height() - self.toast.height() - 42)
+            y = self.height() - self.toast.height() - self.statusBar().height() - 14
+            self.toast.move((self.width() - self.toast.width()) // 2, y)
 
     def closeEvent(self, e) -> None:
         active = self.tab()

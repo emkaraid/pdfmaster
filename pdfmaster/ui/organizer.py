@@ -40,11 +40,11 @@ class Organizer(QWidget):
             bl.addWidget(b)
             return b
 
-        btn("", "rotateleft", lambda: self._act("rotl"), "Повернуть против часовой")
-        btn("", "rotate", lambda: self._act("rot"), "Повернуть по часовой")
-        btn("Удалить", "trash", lambda: self._act("delete"), "Удалить выбранные листы (⌫)")
+        self.rotate_left = btn("", "rotateleft", lambda: self._act("rotl"), "Повернуть против часовой")
+        self.rotate_right = btn("", "rotate", lambda: self._act("rot"), "Повернуть по часовой")
+        self.delete = btn("Удалить", "trash", lambda: self._act("delete"), "Удалить выбранные листы (⌫)")
         self.insert_button = btn("Вставить", "insert", self._insert_menu, "Вставить пустой лист или файл после выбранного")
-        btn("Извлечь…", "extract", lambda: self._act("extract"), "Выбранные листы — в отдельный PDF")
+        self.extract = btn("Извлечь…", "extract", lambda: self._act("extract"), "Выбранные листы — в отдельный PDF")
         btn("Разделить…", "split", tab.split_doc, "По диапазонам или каждые N листов")
         self.info = QLabel("")
         self.info.setProperty("role", "hint")
@@ -91,8 +91,7 @@ class Organizer(QWidget):
         self.tab.view.setFocus()
 
     def _pids(self) -> list:
-        return self.grid.selected_pids() or ([self.tab.model.pages[self.tab.view.current_page()]["id"]]
-                                             if self.tab.model.pages else [])
+        return self.grid.selected_pids()
 
     def _act(self, name: str) -> None:
         pids = self._pids()
@@ -101,12 +100,13 @@ class Organizer(QWidget):
 
     def _sel_changed(self, pids) -> None:
         n = len(pids)
-        self.info.setText(f"Выбрано {n} из {len(self.tab.model.pages)}" if n
-                          else f"Листов: {len(self.tab.model.pages)}")
+        self.info.setText(f"Выбрано {n} из {len(self.tab.model.pages)}" if n else "Выберите листы")
+        for button in (self.rotate_left, self.rotate_right, self.delete, self.extract):
+            button.setEnabled(bool(n))
+        self.tab.stateChanged.emit()
 
     def _insert_menu(self) -> None:
-        pids = self._pids()
-        at = (self.tab.model.page_index(pids[-1]) + 1) if pids else len(self.tab.model.pages)
+        at = self.tab._insert_position()
         self._insert_at(at, self.insert_button.mapToGlobal(QPoint(0, self.insert_button.height())))
 
     def _insert_at(self, at: int, gpos: QPoint) -> None:

@@ -238,7 +238,10 @@ def s3():
 @scenario("4. Листы: перестановка, поворот, удаление, вставка, извлечение")
 def s4():
     tab, path, _ = open_copy("pages6.pdf")
+    if not win.a_thumbs.isChecked():
+        win.a_thumbs.trigger()
     th = tab.thumbs
+    assert th.isVisible()
     th.clearSelection()
     th.item(1).setSelected(True)
     th.item(2).setSelected(True)

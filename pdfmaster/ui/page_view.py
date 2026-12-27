@@ -17,13 +17,13 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QKeySequence, Q
                            QPainterPath, QPen, QPixmap, QPolygonF, QTextCursor, QTextOption, QTransform)
 from PySide6.QtWidgets import (QApplication, QGraphicsItem, QGraphicsObject, QGraphicsPolygonItem,
                                QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView, QMenu,
-                               QMessageBox)
+                               QFrame, QHBoxLayout, QMessageBox, QToolButton)
 
 from ..core import bake as B
 from ..core import fonts as F
 from ..core.textlines import join_para_text, line_key, paragraph_of
 from ..render.budget import ECONOMY
-from . import qtfonts
+from . import icons, qtfonts
 
 GAP = 18.0          # промежуток между листами, пт
 MARGIN = 24.0
@@ -453,10 +453,13 @@ class InlineEditor(QGraphicsTextItem):
         self.document().setDefaultTextOption(opt)
         self.setZValue(40)
         self._done = False
+        self.overflow = False
 
     def keyPressEvent(self, e) -> None:
         if e.key() == Qt.Key_Escape:
-            self.finish(True)
+            # Esc по-прежнему завершает допустимый ввод. Если надпись не
+            # помещается, это выход из редактора без изменения документа.
+            self.finish(not self.overflow)
             return
         if e.matches(QKeySequence.Paste):
             # только простой текст, без чужих шрифтов; в строке — без переводов строк
@@ -540,12 +543,30 @@ class EditSession:
 class PageView(QGraphicsView):
     zoomChanged = Signal(float)
     currentPageChanged = Signal(int)
+    exitReading = Signal()
     selectionChanged = Signal()
     editingChanged = Signal()
 
     def __init__(self, tab):
         super().__init__()
         self.tab = tab
+        self._tsel_items = []
+        self.selection_bar = QFrame(self.viewport())
+        self.selection_bar.setObjectName("selectionBar")
+        bar = QHBoxLayout(self.selection_bar)
+        bar.setContentsMargins(6, 4, 6, 4)
+        bar.setSpacing(3)
+        for label, icon, slot in (("Копировать", "copy", self.copy_selection),
+                                  ("Найти", "search", self._find_selection)):
+            b = QToolButton()
+            b.setText(label)
+            b.setIcon(icons.icon(icon))
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(slot)
+            bar.addWidget(b)
+        self.selection_bar.hide()
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
@@ -585,6 +606,7 @@ class PageView(QGraphicsView):
         self._cancel_rubber()
         if not self.finish_edit(True):
             return
+        self._clear_tsel()
         old = self.items_by_pid
         sc = self.scene()
         for it in list(self.obj_items.values()):
@@ -608,6 +630,9 @@ class PageView(QGraphicsView):
             sc.removeItem(it)
         self.items_by_pid = new
         self.order = [r["id"] for r in self.model.pages]
+        # При малом масштабе полоса прокрутки не меняется и сигнал
+        # навигации после удаления последнего листа может не прийти.
+        self._cur_page = max(0, min(self._cur_page, len(self.order) - 1))
         self._layout()
         for pid in self.order:
             self._sync_objs(pid)
@@ -727,6 +752,7 @@ class PageView(QGraphicsView):
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
+        self.selection_bar.hide()
         if self.fit:
             QTimer.singleShot(0, self, self.apply_fit)
         self.schedule_render()
@@ -773,6 +799,7 @@ class PageView(QGraphicsView):
     # ------------------------------------------------------------ навигация
 
     def _on_scroll(self, *_):
+        self.selection_bar.hide()
         self._track_current()
         self.schedule_render()
 
@@ -802,6 +829,9 @@ class PageView(QGraphicsView):
         self._cur_page = i
         y = it.y() * self.zoom - 10
         self.verticalScrollBar().setValue(int(y))
+        # У последнего листа полоса может упереться в предел. Команды
+        # должны действовать на тот лист, к которому перешли явно.
+        self._cur_page = i
         self.currentPageChanged.emit(i)
 
     def ensure_visible_rect(self, page: PageItem, r: QRectF) -> None:
@@ -1156,6 +1186,7 @@ class PageView(QGraphicsView):
                         b += 1
                     self.tsel = {"pid": page.pid, "lines": lines, "anchor": (li, a), "focus": (li, b)}
                     self._draw_tsel()
+                    self._show_selection_bar()
                     return
         super().mouseDoubleClickEvent(e)
 
@@ -1164,7 +1195,7 @@ class PageView(QGraphicsView):
     tsel = None
     _tsel_drag = False
     _pan = None
-    _tsel_items: list = []
+    _tsel_items: list
 
     def _sel_hit(self, page, lp, lines, nearest: bool = False):
         best = None
@@ -1201,7 +1232,39 @@ class PageView(QGraphicsView):
             out.append(t[s0:s1])
         return "\n".join(out)
 
+    def _find_selection(self):
+        text = " ".join(self.selected_text().split())
+        if text:
+            self._clear_tsel()
+            self.tab.open_search()
+            self.tab.searchbar.edit.setText(text)
+            self.tab.search(text)
+
+    def _show_selection_bar(self):
+        bar = self.selection_bar
+        bar.hide()
+        if not self._tsel_items or not self.selected_text().strip():
+            return
+        bar.adjustSize()
+        area = self.viewport().rect().adjusted(6, 6, -6, -6)
+        if bar.width() > area.width():
+            return
+        bounds = self._tsel_items[0].sceneBoundingRect().united(self._tsel_items[-1].sceneBoundingRect())
+        rect = self.mapFromScene(bounds).boundingRect().intersected(area)
+        if rect.isEmpty():
+            return
+        x = max(area.left(), min(rect.center().x() - bar.width() // 2, area.right() - bar.width()))
+        y = rect.top() - bar.height() - 7
+        if y < area.top():
+            y = rect.bottom() + 7
+            if y + bar.height() > area.bottom():
+                return
+        bar.move(x, y)
+        bar.show()
+        bar.raise_()
+
     def _clear_tsel(self) -> None:
+        self.selection_bar.hide()
         for it in self._tsel_items:
             if it.scene():
                 it.scene().removeItem(it)
@@ -1210,6 +1273,7 @@ class PageView(QGraphicsView):
         self._tsel_drag = False
 
     def _draw_tsel(self) -> None:
+        self.selection_bar.hide()
         for it in self._tsel_items:
             if it.scene():
                 it.scene().removeItem(it)
@@ -1256,6 +1320,7 @@ class PageView(QGraphicsView):
             self.tsel = {"pid": it.pid, "lines": lines, "anchor": (0, 0),
                          "focus": (len(lines) - 1, len(lines[-1]["text"]))}
             self._draw_tsel()
+            self._show_selection_bar()
 
     def mouseMoveEvent(self, e) -> None:
         if self._pan is not None:
@@ -1291,6 +1356,7 @@ class PageView(QGraphicsView):
             return
         if self._tsel_drag:
             self._tsel_drag = False
+            self._show_selection_bar()
             return
         if self.rubber is not None:
             page, start = self.rubber_start
@@ -1377,7 +1443,16 @@ class PageView(QGraphicsView):
                 page = self.items_by_pid[pid]
                 kx, ky = ("cx", "cy") if o["t"] == "image" else ("x", "y")
                 c = page.to_disp(o[kx], o[ky]) + QPointF(dx, dy)
-                o[kx], o[ky] = page.to_unrot(c)
+                x, y = page.to_unrot(c)
+                if o["t"] == "text":
+                    src = self.model.src_page(page.ref)
+                    candidate = dict(o, x=x, y=y)
+                    candidate["wrap_width"] = B.text_width(candidate, src.rect * src.derotation_matrix)
+                    if not B.fits_sheet(src, candidate):
+                        self.tab.toast("Достигнут край листа. Надпись осталась на месте")
+                        return
+                    o["wrap_width"] = candidate["wrap_width"]
+                o[kx], o[ky] = x, y
                 self.model.commit()
                 self.tab.after_change(pages=[pid])
                 return
@@ -1388,6 +1463,9 @@ class PageView(QGraphicsView):
             self.tab.measure.cancel()
             return
         if e.key() == Qt.Key_Escape:
+            if self.tsel:
+                self._clear_tsel()
+                return
             if self.rubber is not None:
                 self._cancel_rubber()
                 return
@@ -1395,6 +1473,8 @@ class PageView(QGraphicsView):
                 self.select(None)
             elif self.mode != "select":
                 self.tab.ctx.request_mode("select")
+            else:
+                self.exitReading.emit()
             return
         if e.key() in (Qt.Key_PageDown, Qt.Key_Space) and not e.modifiers():
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() + int(self.viewport().height() * 0.9))
@@ -1582,6 +1662,9 @@ class PageView(QGraphicsView):
             self.tab.draft.typing()
 
     def _editor_changed(self) -> None:
+        if self.editing and self.editing.editor and self.editing.editor.overflow:
+            self.editing.editor.overflow = False
+            self.tab.side.text.set_hint("")
         sess = self.editing
         if sess is None:
             return
@@ -1640,7 +1723,9 @@ class PageView(QGraphicsView):
                 else:
                     o["text"] = text
                     if not B.fits_sheet(self.model.src_page(page.ref), o):
-                        self.tab.toast("Надпись выходит за край листа. Уменьшите шрифт или сократите текст")
+                        ed.overflow = True
+                        self.tab.side.text.set_hint("Надпись выходит за край листа. Esc отменит ввод.", warn=True)
+                        self.tab.toast("Текст не помещается. Сократите его или нажмите Esc для отмены")
                         ed.setFocus()
                         return False
                     if sess.is_new:
@@ -1709,6 +1794,7 @@ class PageView(QGraphicsView):
             st = dict(o.get("style") or {})
             st.update(style)
             o["style"] = st
+        sess.editor.overflow = False
         # Смена цвета или других свойств не всегда вызывает contentsChanged.
         self._schedule_edit_draft()
         self._style_editor(sess)
@@ -1821,3 +1907,9 @@ class PageView(QGraphicsView):
                 page.search_items.append(g)
                 if cur:
                     self.ensure_visible_rect(page, poly.boundingRect())
+                    # При нескольких листах на экране прокрутка может оставить
+                    # предыдущий лист в верхней трети окна. Целью остаётся найденный.
+                    index = self.model.page_index(pid)
+                    if index != self._cur_page:
+                        self._cur_page = index
+                        self.currentPageChanged.emit(index)

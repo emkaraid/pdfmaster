@@ -119,9 +119,9 @@ def _read(crop, ruled):
             continue
         if not any(c.isalnum() for c in value):
             continue
-        # Движок иногда дорисовывает точку к числу без правого поля.
+        # Движок иногда дорисовывает точку или запятую к числу без правого поля.
         # Проверяем сам скан. Десятичные разделители внутри числа не трогаем.
-        if re.fullmatch(r"[0-9]+[.]", value) and not _trailing_dot(crop):
+        if re.fullmatch(r"[0-9]+[.,]", value) and not _trailing_dot(crop):
             value = value[:-1]
         if re.fullmatch(r"[А-ЯЁа-яё-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.\.", value) and _trailing_dot(crop):
             value = value[:-1]

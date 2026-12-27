@@ -72,6 +72,9 @@ class Preferences(QDialog):
         layout.addWidget(buttons)
 
     def store(self, settings):
+        if self.fields["view/layout"].currentData() != settings.value("view/layout", "auto"):
+            settings.remove("view/thumbs")
+            settings.remove("view/side")
         for key, field in self.fields.items():
             settings.setValue(key, field.isChecked() if isinstance(field, QCheckBox) else field.currentData())
         if not self.fields["session/restore"].isChecked():

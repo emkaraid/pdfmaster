@@ -56,8 +56,10 @@ def window(app, tmp_path, monkeypatch):
         pump(app, 0.05)
 
 
-def test_laptop_start_toolbar_and_search(app, window, fx):
+@pytest.mark.parametrize("workspace", ["plan", "studio"])
+def test_laptop_start_toolbar_and_search(app, window, fx, workspace):
     win = window
+    win.set_workspace(workspace)
     assert win.empty.isVisible() and win.a_open.isEnabled() and not win.a_optimize.isEnabled()
     for b in win.empty.findChildren(QPushButton):
         assert not b.visibleRegion().isEmpty()
@@ -67,9 +69,11 @@ def test_laptop_start_toolbar_and_search(app, window, fx):
         win.resize(width, 550)
         pump(app, 0.05)
         for action in (*win.a_modes.values(), win.a_organize, win.a_find, win.a_print, win.a_optimize):
-            button = win.toolbar.widgetForAction(action)
+            rail_action = action in (*win.a_modes.values(), win.a_organize)
+            bar = win.tools_rail if workspace == "plan" and rail_action else win.toolbar
+            button = bar.widgetForAction(action)
             assert button.isVisible() and button.isEnabled(), (width, action.text())
-            assert win.toolbar.rect().contains(button.geometry())
+            assert bar.rect().contains(button.geometry())
         assert win.zoom_lbl.isVisible()
     tab.view.setFocus()
     QTest.keyClick(tab.view, Qt.Key_F, Qt.ControlModifier)
@@ -79,6 +83,7 @@ def test_laptop_start_toolbar_and_search(app, window, fx):
 
 
 def test_thumbnail_keys_and_organizer(app, window, fx):
+    window.a_thumbs.trigger()
     window.open_paths([fx["pages"]])
     tab = window.tab()
     pump(app, 0.1)
@@ -112,6 +117,7 @@ def test_thumbnail_keys_and_organizer(app, window, fx):
 
 
 def test_document_navigation_drops_stale_single_target_only(app, window, fx):
+    window.a_thumbs.trigger()
     window.open_paths([fx["pages"]])
     tab = window.tab()
     pump(app, 0.1)
@@ -272,6 +278,7 @@ def test_recent_documents_fit_small_screen_and_page_focus(app, window, fx, monke
 
 def test_resize_does_not_hide_print_or_search(app, window, fx):
     win = window
+    win.set_workspace("studio")
     win.open_paths([fx["pages"]])
     seen = {}
     for width in (1100, 900, 960, 850, 845, 900, 1093, 1040):

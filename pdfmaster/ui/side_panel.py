@@ -192,7 +192,17 @@ class TextProps(QWidget):
         self.revert_btn = QPushButton("Вернуть исходный текст")
         self.revert_btn.clicked.connect(self.revert.emit)
         lay.addWidget(self.revert_btn)
-        self.keys = _hint("Enter — готово, Esc — готово.\nВ абзаце: Enter — новая строка, ⌘Enter — готово.")
+        self.edit_buttons = QWidget()
+        row = QHBoxLayout(self.edit_buttons)
+        row.setContentsMargins(0, 3, 0, 0)
+        self.cancel = QPushButton("Отменить ввод")
+        self.done = QPushButton("Готово")
+        self.done.setProperty("primary", True)
+        row.addWidget(self.cancel)
+        row.addWidget(self.done)
+        lay.addWidget(self.edit_buttons)
+        self.edit_buttons.hide()
+        self.keys = _hint("Enter или Esc — готово")
         lay.addWidget(self.keys)
         lay.addStretch(1)
         self._loading = False
@@ -223,8 +233,8 @@ class TextProps(QWidget):
         self.title.setText({"line": "Правка строки", "para": "Правка абзаца", "text": "Новый текст"}.get(kind, "Текст"))
         self.para_btn.setVisible(kind == "line")
         self.revert_btn.setVisible(kind in ("line", "para"))
-        self.keys.setText("Enter или Esc — готово." if kind == "line" else
-                          "Enter — новая строка; ⌘Enter, Esc или клик мимо — готово.")
+        self.keys.setText("Enter или Esc — готово" if kind == "line" else
+                          "Enter — новая строка. ⌘Enter или Esc — готово.")
         self.hint.setText(hint)
         self.hint.setVisible(bool(hint))
         self._loading = False
@@ -289,7 +299,7 @@ class StampPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(_title("Подписи и печати"))
         lay.addWidget(_hint("Выберите образец и нажмите на лист. Для второй вставки выберите образец ещё раз."))
-        b1 = QPushButton(icons.icon("stamp"), "Загрузить скан…")
+        b1 = QPushButton(icons.icon("stamp"), "Из изображения или PDF…")
         b1.setToolTip("JPG, PNG, HEIC или PDF; фон удаляется автоматически")
         b1.clicked.connect(self.importScan.emit)
         b2 = QPushButton(icons.icon("sign"), "Нарисовать подпись…")
@@ -320,10 +330,10 @@ class StampPanel(QWidget):
         self.manage = _hint("Правый клик по образцу — повернуть, переименовать, убрать.")
         lay.addWidget(self.manage)
         er = QHBoxLayout()
-        ex = QPushButton("Экспорт…")
+        ex = QPushButton("Экспорт ZIP…")
         ex.setToolTip("Сохранить все подписи и печати в один файл — например, для другого компьютера")
         ex.clicked.connect(self.exportLib.emit)
-        im = QPushButton("Импорт…")
+        im = QPushButton("Импорт ZIP…")
         im.setToolTip("Добавить подписи и печати из файла экспорта")
         im.clicked.connect(self.importLib.emit)
         self.export_button = ex
@@ -444,45 +454,76 @@ class PagesPanel(QWidget):
         super().__init__()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(_title("Листы"))
-        self.info = _hint("")
-        lay.addWidget(self.info)
-        def btn(key, ic, text, tip):
+        lay.setSpacing(5)
+        card = QFrame()
+        card.setObjectName("selectionInfo")
+        info_layout = QVBoxLayout(card)
+        info_layout.setContentsMargins(14, 11, 12, 11)
+        info_layout.setSpacing(4)
+        self.info = QLabel()
+        self.info.setObjectName("selectionTitle")
+        self.meta = QLabel()
+        self.meta.setObjectName("selectionMeta")
+        info_layout.addWidget(self.info)
+        info_layout.addWidget(self.meta)
+        lay.addWidget(card)
+        lay.addSpacing(3)
+
+        def btn(key, ic, text, tip, target=lay):
             b = QPushButton(icons.icon(ic), "  " + text)
+            b.setAccessibleName(text)
             b.setToolTip(tip)
-            b.setProperty("listitem", True)
+            if key == "organize":
+                b.setObjectName("managePages")
+            else:
+                b.setProperty("quickTool" if target is turns else "listitem", True)
             if key == "delete":
                 b.setProperty("danger", True)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, k=key: self.action.emit(k))
-            lay.addWidget(b)
+            target.addWidget(b)
 
-        lay.setSpacing(4)
+        turns = QHBoxLayout()
+        lay.addLayout(turns)
+        btn("rotl", "rotateleft", "Влево", "Повернуть на 90° против часовой стрелки", turns)
+        btn("rot", "rotate", "Вправо", "Повернуть на 90° по часовой стрелке", turns)
         btn("organize", "grid", "Управление листами", "Крупные миниатюры, поворот и перестановка")
-        for key, ic, text, tip in (
-                ("rot", "rotate", "Повернуть по часовой", "Повернуть выбранные листы (или текущий)"),
-                ("rotl", "rotateleft", "Повернуть против часовой", ""),
-                ("blank", "blank", "Вставить пустой лист", "После текущего листа"),
-                ("insert", "insert", "Вставить PDF или фото…", "После текущего листа"),
-                ("extract", "extract", "Извлечь в отдельный PDF…", "Выбранные листы"),
-                ("split", "split", "Разделить документ…", "По диапазонам или каждые N листов"),
-                ("delete", "trash", "Удалить листы", "Выбранные листы (или текущий)")):
-            btn(key, ic, text, tip)
-        lay.addSpacing(8)
+        lay.addSpacing(11)
+        lay.addWidget(_section("ЛИСТЫ"))
+        btn("insert", "insert", "Вставить PDF или фото…", "После текущего листа")
+        btn("blank", "blank", "Добавить пустой лист", "После текущего листа")
+        btn("extract", "extract", "Извлечь в PDF…", "Сохранить выбранные листы в отдельный файл")
+        btn("split", "split", "Разделить документ…", "По диапазонам или каждые N листов")
+        btn("delete", "trash", "Удалить листы", "Удалить выбранные листы или текущий")
         keys = "Ctrl или Shift" if platform_text.IS_WIN else "⌘ или ⇧"
         lay.addWidget(_hint(f"Для выбора нескольких листов удерживайте {keys}."))
-        lay.addSpacing(14)
-        lay.addWidget(_title("Документ"))
-        btn("scan", "scan", "Правка скана", "Заменить слово или цифры на изображении (⇧⌘K)")
-        btn("ocr", "search", "Распознать текст…", "Сделать сканы доступными для поиска и копирования")
-        btn("deskew", "rotate", "Выровнять сканы…", "Убрать небольшой наклон на фотографиях листов")
-        btn("compare", "split", "Сравнить PDF…", "Показать два файла рядом и подсветить отличия")
-        btn("print", "print", "Печать…", "Распечатать документ со всеми правками, подписями и печатями (⌘P)")
-        btn("optimize", "optimize", "Сжать PDF…", "Подобрать сжатие и сохранить копию")
+        lay.addSpacing(10)
+        lay.addWidget(_line())
+        lay.addSpacing(4)
+        fold = QToolButton()
+        fold.setObjectName("documentTools")
+        fold.setText("Документ")
+        fold.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        fold.setCheckable(True)
+        fold.setChecked(True)
+        fold.setCursor(Qt.PointingHandCursor)
+        fold.setArrowType(Qt.DownArrow)
+        lay.addWidget(fold)
+        self.tools = QWidget()
+        group = QVBoxLayout(self.tools)
+        group.setSpacing(3)
+        group.setContentsMargins(0, 0, 0, 0)
+        btn("ocr", "search", "Распознать текст…", "Добавить поиск и копирование на сканы", group)
+        btn("deskew", "rotate", "Выровнять сканы…", "Убрать небольшой наклон листов", group)
+        btn("compare", "split", "Сравнить PDF…", "Показать два файла рядом и подсветить отличия", group)
+        lay.addWidget(self.tools)
+        fold.toggled.connect(self.tools.setVisible)
+        fold.toggled.connect(lambda on: fold.setArrowType(Qt.DownArrow if on else Qt.RightArrow))
         lay.addStretch(1)
 
-    def set_info(self, n_sel: int, cur: int, total: int) -> None:
-        self.info.setText(f"Выбрано листов: {n_sel}" if n_sel else f"Текущий лист: {cur + 1} из {total}")
+    def set_info(self, n_sel: int, cur: int, total: int, meta="") -> None:
+        self.info.setText(f"Выбрано листов: {n_sel}" if n_sel > 1 else f"Лист {cur + 1} из {total}")
+        self.meta.setText(meta or f"Всего в документе  ·  {total}")
 
 
 class ScanPanel(QWidget):

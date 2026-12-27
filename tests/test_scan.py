@@ -238,12 +238,15 @@ def test_failed_second_pass_preserves_first_reading(monkeypatch):
     assert scan._read(Image.new("L", (180, 40)), ruled=True) == (["Пример"], "")
 
 
-def test_numeric_trailing_dot_requires_ink(monkeypatch):
-    monkeypatch.setattr(scan, "recognize", lambda *_: "12345.")
-    for suffix in ("", "."):
-        img = sample("12345"+suffix).crop((0, 0, 240, 150)).convert("L")
+@pytest.mark.parametrize("mark", [".", ","])
+def test_numeric_trailing_mark_requires_ink(monkeypatch, mark):
+    monkeypatch.setattr(scan, "recognize", lambda *_: "12345" + mark)
+    for suffix in ("", mark):
+        img = sample("12345" + suffix).crop((0, 0, 240, 150)).convert("L")
         crop = img.crop(Image.fromarray(scan._ink(img)[3]).getbbox())
-        assert scan._read(crop, False)[0] == ["12345"+suffix]
+        assert scan._read(crop, False)[0] == ["12345" + suffix]
+    monkeypatch.setattr(scan, "recognize", lambda *_: "123" + mark + "45")
+    assert scan._read(crop, False)[0] == ["123" + mark + "45"]
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])

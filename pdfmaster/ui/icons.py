@@ -10,9 +10,8 @@ _cache: dict = {}
 
 
 def _ink(disabled=False) -> QColor:
-    pal = QGuiApplication.palette()
-    c = pal.color(QPalette.Disabled if disabled else QPalette.Active, QPalette.WindowText)
-    return c
+    from . import theme
+    return QGuiApplication.palette().color(QPalette.Disabled, QPalette.WindowText) if disabled else theme.color("text")
 
 
 def _draw(name: str, p: QPainter, c: QColor) -> None:
@@ -33,9 +32,40 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
         path = QPainterPath(P(3, 15)); path.lineTo(3, 5); path.lineTo(9, 5); path.lineTo(11, 7); path.lineTo(18, 7); path.lineTo(18, 10)
         p.drawPath(path)
     elif name == "save":
-        p.drawRoundedRect(QRectF(4, 4, 16, 16), 2, 2)
-        p.drawRect(QRectF(8, 4, 8, 5))
-        p.drawRect(QRectF(7, 13, 10, 7))
+        path = QPainterPath(P(5, 3))
+        for pt in (P(16, 3), P(21, 8), P(21, 19)):
+            path.lineTo(pt)
+        path.quadTo(P(21, 21), P(19, 21))
+        path.lineTo(P(5, 21))
+        path.quadTo(P(3, 21), P(3, 19))
+        path.lineTo(P(3, 5))
+        path.quadTo(P(3, 3), P(5, 3))
+        p.drawPath(path)
+        p.drawLine(P(8, 3), P(8, 8))
+        p.drawLine(P(8, 8), P(15, 8))
+        p.drawLine(P(15, 8), P(15, 3))
+        p.drawRoundedRect(QRectF(7, 13, 10, 8), 1, 1)
+    elif name == "layout":
+        p.drawRoundedRect(QRectF(3, 3, 18, 18), 3, 3)
+        p.drawLine(P(3, 9), P(21, 9))
+        p.drawLine(P(10, 9), P(10, 21))
+    elif name == "reading":
+        for x, u in ((3, 1), (21, -1)):
+            for y, v in ((3, 1), (21, -1)):
+                p.drawLine(P(x, y), P(x + u * 5, y))
+                p.drawLine(P(x, y), P(x, y + v * 5))
+    elif name == "copy":
+        p.drawRoundedRect(QRectF(8, 8, 13, 13), 2, 2)
+        path = QPainterPath(P(5, 16))
+        path.quadTo(P(3, 16), P(3, 14))
+        path.lineTo(P(3, 5))
+        path.quadTo(P(3, 3), P(5, 3))
+        path.lineTo(P(14, 3))
+        path.quadTo(P(16, 3), P(16, 5))
+        p.drawPath(path)
+    elif name == "right":
+        p.drawLine(P(9, 6), P(15, 12))
+        p.drawLine(P(15, 12), P(9, 18))
     elif name == "saveas":
         p.drawRoundedRect(QRectF(3, 6, 14, 14), 2, 2)
         p.drawRect(QRectF(6, 6, 7, 4))
@@ -69,17 +99,27 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
         p.drawLine(P(12, 8), P(12, 16))
         p.drawLine(P(10, 16), P(14, 16))
     elif name == "edittext":
-        p.drawLine(P(4, 5), P(14, 5)); p.drawLine(P(9, 5), P(9, 18))
-        p.drawLine(P(17, 8), P(17, 20)); p.drawLine(P(15, 8), P(19, 8)); p.drawLine(P(15, 20), P(19, 20))
+        path = QPainterPath(P(4, 16))
+        path.lineTo(P(15.8, 4.2))
+        path.cubicTo(P(18.9, 1.1), P(23, 5.1), P(19.8, 8.3))
+        path.lineTo(P(8, 20))
+        path.lineTo(P(3, 21))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(P(14, 6), P(18, 10))
+        p.drawLine(P(13, 21), P(21, 21))
     elif name == "addtext":
         p.drawRect(QRectF(3, 6, 18, 13))
         p.drawLine(P(7, 10), P(14, 10)); p.drawLine(P(10.5, 10), P(10.5, 16))
         p.drawLine(P(17, 1.5), P(17, 6.5)); p.drawLine(P(14.5, 4), P(19.5, 4))
     elif name == "erase":
-        pen.setStyle(Qt.DashLine); pen.setDashPattern([2, 2]); p.setPen(pen)
-        p.drawRect(QRectF(3, 5, 18, 14))
-        pen.setStyle(Qt.SolidLine); p.setPen(pen)
-        p.drawLine(P(8, 9), P(16, 15)); p.drawLine(P(16, 9), P(8, 15))
+        path = QPainterPath(P(3, 14))
+        for pt in (P(13, 4), P(21, 12), P(13, 20), P(8, 20), P(3, 15)):
+            path.lineTo(pt)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(P(7, 10), P(15, 18))
+        p.drawLine(P(13, 20), P(22, 20))
     elif name == "stamp":
         p.drawEllipse(QRectF(5, 3, 14, 10))
         p.drawLine(P(10, 13), P(9, 17)); p.drawLine(P(14, 13), P(15, 17))

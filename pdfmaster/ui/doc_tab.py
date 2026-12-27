@@ -125,6 +125,7 @@ class DocTab(QWidget):
     titleChanged = Signal()
     stateChanged = Signal()          # undo/redo, режим, выделение — обновить кнопки
     toastRequested = Signal(str)
+    pagesDeleted = Signal(int)
 
     def __init__(self, app_ctx, model: DocModel):
         super().__init__()
@@ -161,7 +162,6 @@ class DocTab(QWidget):
         self.split = QSplitter(Qt.Horizontal)
         self.split.setChildrenCollapsible(False)
         self.split.setHandleWidth(1)
-        self.split.setStyleSheet("QSplitter::handle { background: palette(midlight); }")
         self.thumbs = ThumbPanel(self)
         self.view = PageView(self)
         self.side = SidePanel()
@@ -203,6 +203,8 @@ class DocTab(QWidget):
         self.thumbs.selectionPids.connect(lambda *_: self.update_props())
         sp = self.side
         sp.text.changed.connect(self._text_style_changed)
+        sp.text.cancel.clicked.connect(lambda: self.view.finish_edit(False))
+        sp.text.done.clicked.connect(lambda: self.view.finish_edit(True))
         sp.text.paragraph.connect(self.view.toggle_paragraph)
         sp.text.revert.connect(self.view.revert_edit)
         sp.stamps.importScan.connect(self.import_scan)
@@ -232,7 +234,7 @@ class DocTab(QWidget):
         self.thumbs.set_current(0)
         self.organizer.rebuild()
         self.update_props()
-        QTimer.singleShot(0, self, lambda: self.view.set_fit("width"))
+        QTimer.singleShot(0, self, self.view.apply_fit)
 
     def schedule_para_hint(self) -> None:
         if not hasattr(self, "_para_timer"):
@@ -282,11 +284,13 @@ class DocTab(QWidget):
         if on:
             if not self.view.finish_edit(True):
                 return
-            self.organizer.grid.select_pids(self.thumbs.selected_pids())
+            if not self.searchbar.isHidden():
+                self.close_search()
+            self.organizer.grid.select_pids([] if self.thumbs.isHidden() else self.thumbs.selected_pids())
             self.center.setCurrentWidget(self.organizer)
             self.organizer.grid.setFocus()
         else:
-            self.thumbs.select_pids(self.organizer.grid.selected_pids())
+            self.thumbs.select_pids([] if self.thumbs.isHidden() else self.organizer.grid.selected_pids())
             self.center.setCurrentWidget(self.split)
             self.view.schedule_render()
 
@@ -295,7 +299,7 @@ class DocTab(QWidget):
 
     def target_pids_any(self) -> list[str]:
         if self.organizer_shown():
-            return self.organizer.grid.selected_pids() or self.target_pids()
+            return self.organizer.grid.selected_pids()
         return self.target_pids()
 
     def _add_banner(self, text: str) -> None:
@@ -313,6 +317,7 @@ class DocTab(QWidget):
 
     def release_resources(self) -> None:
         self._refresh_search.stop()
+        self.measure.close()
         self.view._render_timer.stop()
         self.model.listeners.remove(self._model_changed)
         self.model.listeners.remove(self.draft.schedule)
@@ -430,7 +435,7 @@ class DocTab(QWidget):
     def after_change(self, pages=None, structure: bool = False, quiet: bool = False) -> None:
         if structure:
             self.view.rebuild()
-            self.measure.rebuild()
+            self.measure.rebuild(structure=True)
             self.thumbs.rebuild()
             self.thumbs.set_current(self.view.current_page())
             self.organizer.rebuild()
@@ -496,6 +501,7 @@ class DocTab(QWidget):
     def _update_props(self) -> None:
         sp = self.side
         sess = self.view.editing
+        sp.text.edit_buttons.setVisible(sess is not None)
         if sess is not None:
             o = sess.obj
             if sess.kind == "text":
@@ -540,6 +546,7 @@ class DocTab(QWidget):
             sp.show_page("scan")
         elif self.mode == "measure":
             sp.show_page("measure")
+            self.measure.show_scale(self.view.page_item_at_index(self.view.current_page()))
         elif self.mode == "stamp":
             sp.stamps.show_obj(None)
             sp.show_page("stamps")
@@ -552,7 +559,7 @@ class DocTab(QWidget):
                          color=st["color"])
             sp.show_page("text")
         else:
-            sp.pages.set_info(len(self.thumbs.selected_pids()), self.view.current_page(), len(self.model.pages))
+            self._page_info(self.view.current_page())
             sp.show_page("pages")
 
     def scan_dialog(self, page, rect, existing=None):
@@ -605,18 +612,33 @@ class DocTab(QWidget):
             self.model.commit()
             self.after_change(pages=[pid])
 
+    def _page_info(self, i):
+        selected = [] if self.thumbs.isHidden() else self.thumbs.selected_pids()
+        total = len(self.model.pages)
+        meta = ""
+        if len(selected) == 1:
+            i = self.model.page_index(selected[0])
+        if len(selected) <= 1 and 0 <= i < total:
+            w, h = self.model.display_size(self.model.pages[i])
+            size = ops.page_format(w, h)
+            dims = f"{round(w * 25.4 / 72)} × {round(h * 25.4 / 72)} мм"
+            meta = f"{size}   ·   {dims}" if size.startswith("A") else dims
+        self.side.pages.set_info(len(selected), i, total, meta)
+
     def _on_current_page(self, i: int) -> None:
         self.thumbs.set_current(i)
+        if self.mode == "measure":
+            self.measure.show_scale(self.view.page_item_at_index(i))
         if self.mode == "edit":
             self.prefetch_lines([it.pid for it, _ in self.view.visible_pages()])
         if self.side.stack.currentWidget() is self.side.pages:
-            self.side.pages.set_info(len(self.thumbs.selected_pids()), i, len(self.model.pages))
+            self._page_info(i)
         self.stateChanged.emit()
 
     # ------------------------------------------------------------ листы
 
     def target_pids(self) -> list[str]:
-        sel = self.thumbs.selected_pids()
+        sel = [] if self.thumbs.isHidden() else self.thumbs.selected_pids()
         if sel:
             return sel
         i = self.view.current_page()
@@ -641,13 +663,14 @@ class DocTab(QWidget):
         self.model.delete_pages(pids)
         self.thumbs.clearSelection()
         self.after_change(structure=True)
-        self.toast(f"Удалено листов: {len(pids)}. Отменить — ⌘Z")
+        self.pagesDeleted.emit(len(pids))
 
     def _insert_position(self):
         if self.organizer_shown():
             pids = self.organizer.grid.selected_pids()
             if pids:
                 return max(self.model.page_index(pid) for pid in pids) + 1
+            return len(self.model.pages)
         return self.view.current_page() + 1
 
     def insert_blank(self, at: int | None = None) -> None:
@@ -999,9 +1022,13 @@ class DocTab(QWidget):
         n = len(s["flat"])
         self.searchbar.count.setText(f"{s['i'] + 1} из {n}" if n else "не найдено")
         cur = s["flat"][s["i"]] if n else None
+        if cur:
+            self.thumbs.clearSelection()
         self.view.show_search(s["results"], cur)
 
     def search_step(self, d: int) -> None:
+        if self.searchbar.isHidden() or self.organizer_shown():
+            self.open_search()
         s = self._search
         if not s["flat"]:
             if self.searchbar.edit.text().strip():

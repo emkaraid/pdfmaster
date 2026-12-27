@@ -1,8 +1,6 @@
 """Оформление: цветовые токены (светлая и тёмная тема) и общий стиль приложения.
 
-Один источник цветов на всю программу. Фирменный цвет — красно-оранжевый из иконки
-(#D6452F): им отмечены активный режим, главные кнопки и выбранные листы. Синий
-остаётся только за выделением текста на листе — как в любом редакторе.
+У каждого оформления есть светлая и тёмная палитры. Выделение текста остаётся синим.
 """
 from __future__ import annotations
 
@@ -65,8 +63,35 @@ def is_dark() -> bool:
     return QGuiApplication.palette().color(QPalette.Window).lightness() < 128
 
 
+# Системный светлый/тёмный режим независим от расположения инструментов.
+DEFAULT_WORKSPACE = "plan"
+WORKSPACES = {"plan": "Чертёж", "studio": "Студия", "focus": "Фокус"}
+_workspace = DEFAULT_WORKSPACE
+_palettes = {}
+for key, light, dark in (
+    ("studio", ("#D54329", "#B2341F", "#E8E9ED", "#F5F6F9", "213,67,41"),
+               ("#EF795B", "#FF9A80", "#191B20", "#212328", "239,121,91")),
+    ("focus", ("#365EDC", "#2546BB", "#E4E9F3", "#F3F6FB", "54,94,220"),
+              ("#7C9DFF", "#ACC2FF", "#12161E", "#191F2B", "124,157,255")),
+    ("plan", ("#00796C", "#086256", "#E4EBE9", "#F2F7F5", "0,121,108"),
+             ("#4BC3AE", "#81DFCE", "#141F20", "#1C292A", "75,195,174")),
+):
+    for base, values in ((LIGHT, light), (DARK, dark)):
+        accent, ink, canvas, bg, rgb = values
+        _palettes[key, base is DARK] = dict(
+            base, accent=accent, accent_hover=ink, accent_text=ink, canvas=canvas, bg=bg,
+            surface2=bg, accent_tint=f"rgba({rgb},0.11)", accent_tint2=f"rgba({rgb},0.18)",
+            text3="#939EAE" if base is DARK else "#687485",
+            primary_ink="#10151F" if base is DARK else "#FFFFFF",
+        )
+
+
+def workspace():
+    return _workspace
+
+
 def tokens() -> dict:
-    return DARK if is_dark() else LIGHT
+    return _palettes[_workspace, is_dark()]
 
 
 def color(name: str) -> QColor:
@@ -120,6 +145,7 @@ def stylesheet() -> str:
     t = tokens()
     up, down = _chevron_png(t["text2"], True), _chevron_png(t["text2"], False)
     return f"""
+QMainWindow, QMainWindow QLabel {{ color: {t['text']}; }}
 QDialog, QMessageBox {{ background: {t['bg']}; color: {t['text']}; }}
 QDialog QLabel, QMessageBox QLabel {{ color: {t['text']}; }}
 QDialog QGroupBox {{ margin-top: 12px; padding: 14px 10px 8px; border: 1px solid {t['border']};
@@ -127,7 +153,7 @@ QDialog QGroupBox {{ margin-top: 12px; padding: 14px 10px 8px; border: 1px solid
 QDialog QGroupBox::title {{ subcontrol-origin: margin; left: 10px; color: {t['text2']};
     padding: 0 4px; font-weight: 600; }}
 QPushButton:focus {{ border-color: {t['select']}; }}
-QDialog QPushButton:default:enabled {{ background: {t['accent']}; color: white; border-color: {t['accent']}; }}
+QDialog QPushButton:default:enabled {{ background: {t['accent']}; color: {t['primary_ink']}; border-color: {t['accent']}; }}
 QDialog QDialogButtonBox QPushButton {{ min-width: 74px; padding: 7px 13px; }}
 QDialog QDialogButtonBox QPushButton:default {{ font-weight: 600; }}
 QDialog QDialogButtonBox QPushButton:focus {{ border-color: {t['select']}; }}
@@ -183,7 +209,7 @@ QTabWidget#docTabs QTabBar::tab {{
     border-top-left-radius: 9px; border-top-right-radius: 9px;
 }}
 QTabWidget#docTabs QTabBar::tab:selected {{
-    background: {t['surface']}; color: {t['text']}; border-color: {t['border']};
+    background: {t['surface']}; color: {t['text']}; border-color: {t['border']}; font-weight: 600;
 }}
 QTabWidget#docTabs QTabBar::tab:hover:!selected {{ background: {t['hover']}; color: {t['text']}; }}
 QToolButton#tabClose {{ border: none; border-radius: 6px; padding: 0; margin: 0 0 0 4px; }}
@@ -205,7 +231,7 @@ QPushButton:hover {{ background: {t['surface2']}; border-color: {t['text3']}; }}
 QPushButton:pressed {{ background: {t['pressed']}; }}
 QPushButton:disabled {{ color: {t['text3']}; border-color: {t['border']}; }}
 QPushButton[primary="true"] {{
-    background: {t['accent']}; border-color: {t['accent']}; color: white; font-weight: 600; padding: 8px 18px;
+    background: {t['accent']}; border-color: {t['accent']}; color: {t['primary_ink']}; font-weight: 600; padding: 8px 18px;
 }}
 QPushButton[primary="true"]:hover {{ background: {t['accent_hover']}; border-color: {t['accent_hover']}; }}
 QPushButton[ghost="true"] {{ background: transparent; border-color: transparent; color: {t['text2']}; }}
@@ -216,12 +242,53 @@ QPushButton[listitem="true"] {{
 }}
 QPushButton[listitem="true"]:hover {{ background: {t['hover']}; }}
 QPushButton[listitem="true"]:pressed {{ background: {t['pressed']}; }}
-QPushButton[danger="true"] {{ color: {t['accent_text']}; }}
+QPushButton[danger="true"] {{ color: {"#ff937d" if is_dark() else "#B73325"}; }}
 QFrame#guide {{ background: {t['surface2']}; border: 1px solid {t['border']}; border-radius: 12px; }}
 QPushButton[quick="true"] {{ background: {t['surface2']}; font-weight: 500; padding: 10px 8px; }}
 QPushButton[quick="true"]:hover {{ color: {t['accent_text']}; border-color: {t['accent']}; }}
 QToolBar#main[compact="true"] QToolButton {{ font-size: 12px; padding: 4px 3px; }}
 QToolBar#main[compact="true"]::separator {{ margin: 6px 4px; }}
+QToolBar#main[mini="true"] QToolButton {{ font-size: 11px; padding: 3px 2px; margin: 0; }}
+QToolBar#main[mini="true"]::separator {{ margin: 5px 2px; }}
+QToolBar#main[mini="true"] QToolButton#zoomLbl {{ min-width: 46px; }}
+QToolBar#toolsRail {{
+    background: {t['surface']}; border: 0; border-right: 1px solid {t['border2']};
+    padding: 8px 7px; spacing: 5px;
+}}
+QToolBar#toolsRail QToolButton {{
+    background: transparent; padding: 7px 5px; border: 0; border-radius: 9px;
+    color: {t['text2']}; font-size: 12px; font-weight: 500;
+}}
+QToolBar#toolsRail[wide="true"] QToolButton {{ text-align: left; font-size: 13px; padding: 10px 8px; }}
+QToolBar#toolsRail[small="true"] QToolButton {{ padding: 4px; }}
+QToolBar#toolsRail QToolButton:hover {{ background: {t['hover']}; color: {t['text']}; }}
+QToolBar#toolsRail QToolButton:checked {{ background: {t['accent_tint2']}; color: {t['accent_text']}; }}
+QToolBar#toolsRail::separator {{ background: {t['border']}; height: 1px; margin: 4px 7px; }}
+QToolBar#main[flat="true"] QToolButton {{ padding: 7px 9px; font-size: 13px; }}
+QToolBar#main[flat="true"] QFrame#pill QToolButton {{ padding: 5px 6px; }}
+QToolBar#main QToolButton#saveButton {{ padding-right: 10px; }}
+QToolBar#main QToolButton#saveButton {{ color: {t['accent_text']}; background: {t['accent_tint']}; font-weight: 600; }}
+QToolBar#main QToolButton#saveButton:hover {{ background: {t['accent_tint2']}; }}
+QToolBar#main QToolButton:focus, QToolBar#toolsRail QToolButton:focus,
+QPushButton[listitem="true"]:focus, QStatusBar QToolButton:focus {{ background: {t['accent_tint']}; }}
+QToolButton#workspacePicker {{ border-radius: 7px; padding: 3px 6px; color: {t['text2']}; }}
+QToolButton#workspacePicker::menu-indicator {{ image: none; }}
+QFrame#selectionBar {{ background: {t['surface']}; border: 1px solid {t['border2']}; border-radius: 12px; }}
+QFrame#selectionBar QToolButton {{ border: 0; color: {t['text']}; padding: 6px; border-radius: 7px; font-weight: 500; }}
+QFrame#selectionBar QToolButton:hover {{ color: {t['accent_text']}; background: {t['accent_tint']}; }}
+QPushButton[quickTool="true"] {{ padding: 7px 4px; font-size: 12px; font-weight: 500; }}
+QPushButton[quickTool="true"]:hover {{ color: {t['accent_text']}; border-color: {t['accent']}; }}
+QFrame#selectionInfo {{ background: {t['accent_tint']}; border-radius: 10px; }}
+QLabel#selectionTitle {{ color: {t['accent_text']}; font-weight: 600; font-size: 14px; }}
+QLabel#selectionMeta {{ color: {t['text2']}; font-size: 12px; }}
+QPushButton#managePages {{ text-align: left; padding: 8px 10px; background: {t['surface2']}; font-weight: 600; }}
+QPushButton#managePages:hover {{ border-color: {t['accent']}; }}
+QToolButton#documentTools {{ font-size: 13px; font-weight: 600; color: {t['text']}; padding: 5px 0; border: 0; }}
+QToolButton#documentTools:hover {{ color: {t['accent_text']}; }}
+QToolButton#reading:checked {{ background: {t['accent_tint']}; }}
+QLabel#modeName {{ min-height: 23px; }}
+QToolBar#main QToolButton#saveButton::menu-button {{ border-left: 1px solid {t['accent_tint2']}; }}
+QToolBar#main QToolButton#saveButton::menu-arrow {{ image: url({down}); width: 10px; height: 10px; }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background: {t['surface']}; color: {t['text']};
@@ -254,6 +321,17 @@ QToolButton[toggle="true"]:hover {{ background: {t['hover']}; }}
 QToolButton[toggle="true"]:checked {{
     background: {t['accent_tint2']}; border-color: {t['accent']}; color: {t['accent_text']};
 }}
+QPushButton[measureKind="true"] {{
+    border-radius: 8px; border: 1px solid {t['border']}; padding: 7px 5px;
+    background: {t['surface2']}; color: {t['text2']}; font-size: 12px; font-weight: 600;
+}}
+QPushButton[measureKind="true"]:checked {{ background: {t['accent_tint']}; border-color: {t['accent']}; color: {t['accent_text']}; }}
+QPushButton[measureKind="true"]:hover {{ border-color: {t['accent']}; }}
+QLabel#scaleSource {{ color: {t['text2']}; font-size: 12px; }}
+QLabel#measurement {{ color: {t['accent_text']}; font-size: 26px; font-weight: 600; }}
+QListWidget#measureList {{ background: {t['surface2']}; border: 1px solid {t['border']}; border-radius: 10px; color: {t['text']}; }}
+QListWidget#measureList::item {{ padding: 7px; }}
+QListWidget#measureList::item:selected {{ background: {t['accent_tint']}; color: {t['text']}; }}
 QListWidget#stampLib {{ background: {t['surface2']}; border: 1px solid {t['border']}; border-radius: 10px;
     padding: 6px; outline: none; }}
 QListWidget#stampLib::item {{ border: 2px solid transparent; border-radius: 10px; padding: 4px;
@@ -280,10 +358,12 @@ QSplitter::handle {{ background: {t['border']}; }}
 QStatusBar {{ background: {t['surface']}; border-top: 1px solid {t['border']}; color: {t['text2']}; }}
 QStatusBar::item {{ border: none; }}
 QStatusBar QLabel {{ color: {t['text2']}; }}
+QStatusBar QToolButton#workspacePicker {{ border: 1px solid {t['border']}; background: {t['surface2']}; padding: 4px 6px; }}
+QStatusBar QToolButton#workspacePicker:hover {{ border-color: {t['accent']}; }}
 QStatusBar QLabel#modeHint {{ color: {t['text2']}; padding-left: 6px; }}
 QStatusBar QLabel#modeName {{
-    color: {t['accent_text']}; background: {t['accent_tint']}; border-radius: 6px;
-    padding: 1px 8px; font-weight: 600;
+    color: {t['accent_text']}; background: {t['accent_tint']}; border-radius: 7px;
+    padding: 2px 9px; font-weight: 600;
 }}
 QStatusBar QToolButton {{ border: none; border-radius: 6px; padding: 2px; }}
 QStatusBar QSpinBox#pageSpin {{ padding: 0 4px; font-weight: 600; }}
@@ -331,5 +411,7 @@ QMenu::separator {{ height: 1px; background: {t['border']}; margin: 4px 8px; }}
 """
 
 
-def apply(app) -> None:
+def apply(app, workspace=DEFAULT_WORKSPACE) -> None:
+    global _workspace
+    _workspace = workspace if workspace in WORKSPACES else DEFAULT_WORKSPACE
     app.setStyleSheet(stylesheet())

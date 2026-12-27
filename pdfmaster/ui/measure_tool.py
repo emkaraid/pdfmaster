@@ -8,9 +8,10 @@ from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainterPath, QPen
 from PySide6.QtWidgets import (QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QGraphicsEllipseItem, QGraphicsItem,
                                QGraphicsPathItem, QGraphicsRectItem, QGraphicsSimpleTextItem, QHBoxLayout,
-                               QInputDialog, QLabel, QListWidget, QPushButton, QRadioButton, QVBoxLayout, QWidget)
+                               QInputDialog, QLabel, QListWidget, QPushButton, QVBoxLayout, QWidget)
 
 from ..core import measure as M
+from ..render.budget import ECONOMY
 
 COLOR = QColor(214, 69, 47)
 SCALES = [0, 1, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000]
@@ -29,21 +30,28 @@ class MeasurePanel(QWidget):
         t = QLabel("Линейка")
         t.setProperty("role", "title")
         lay.addWidget(t)
-        hint = QLabel("Кликните в начало и в конец. Для ломаной и площади — несколько кликов, двойной клик или "
-                      "Enter — готово, Esc — отмена. ⇧ — угол кратно 15°.")
-        hint.setWordWrap(True)
-        hint.setProperty("role", "hint")
-        lay.addWidget(hint)
+        lay.setSpacing(9)
         self.kind = QButtonGroup(self)
         self.kind_row = QHBoxLayout()
+        self.kind_row.setSpacing(4)
         for i, (k, name) in enumerate((("dist", "Длина"), ("poly", "Ломаная"), ("area", "Площадь"))):
-            rb = QRadioButton(name)
+            rb = QPushButton(name)
+            rb.setCheckable(True)
             rb.setProperty("k", k)
+            rb.setProperty("measureKind", True)
+            rb.setCursor(Qt.PointingHandCursor)
             self.kind.addButton(rb, i)
-            self.kind_row.addWidget(rb)
+            self.kind_row.addWidget(rb, 1)
             if i == 0:
                 rb.setChecked(True)
         lay.addLayout(self.kind_row)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setProperty("role", "hint")
+        self.kind.idToggled.connect(lambda _, on: on and self._update_hint())
+        self._update_hint()
+        lay.addWidget(self.hint)
+        lay.addSpacing(6)
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Масштаб:"))
         self.scale = QComboBox()
@@ -55,6 +63,7 @@ class MeasurePanel(QWidget):
         r2.addWidget(self.scale, 1)
         lay.addLayout(r2)
         self.file_scale = QLabel("")
+        self.file_scale.setObjectName("scaleSource")
         self.file_scale.setProperty("role", "hint")
         self.file_scale.setWordWrap(True)
         lay.addWidget(self.file_scale)
@@ -66,6 +75,7 @@ class MeasurePanel(QWidget):
         self.snap.setChecked(True)
         lay.addWidget(self.snap)
         self.result = QLabel("")
+        self.result.setObjectName("measurement")
         f2 = self.result.font()
         f2.setPointSizeF(f2.pointSizeF() + 5)
         f2.setBold(True)
@@ -77,19 +87,22 @@ class MeasurePanel(QWidget):
         self.sub.setProperty("role", "hint")
         self.sub.setWordWrap(True)
         lay.addWidget(self.sub)
-        self.empty = QLabel("Измерений пока нет. Результат появится здесь, список — ниже.")
+        self.empty = QLabel("Первое измерение появится здесь.")
         self.empty.setProperty("role", "hint")
         self.empty.setWordWrap(True)
         lay.addWidget(self.empty)
-        self.list_title = QLabel("Измерения:")
+        self.list_title = QLabel("ИЗМЕРЕНИЯ")
+        self.list_title.setProperty("role", "section")
         lay.addWidget(self.list_title)
         self.list = QListWidget()
+        self.list.setObjectName("measureList")
         self.list.setMinimumHeight(90)
         self.list.setWordWrap(True)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         lay.addWidget(self.list)
         r3 = QHBoxLayout()
         doc = QPushButton("Добавить в PDF")
+        doc.setProperty("primary", True)
         doc.setToolTip("Записать измерения в PDF размерными линиями с подписями")
         doc.clicked.connect(self.toDocument.emit)
         clr = QPushButton("Очистить")
@@ -104,6 +117,13 @@ class MeasurePanel(QWidget):
         self._scale_index = self.scale.currentIndex()
         self.scale.currentIndexChanged.connect(self._scale_changed)
         self._custom = None
+
+    def _update_hint(self):
+        self.hint.setText({
+            "dist": "Укажите начало и конец отрезка. Удерживайте ⇧ для шага в 15°.",
+            "poly": "Отметьте точки ломаной. Enter — завершить, Esc — отменить.",
+            "area": "Отметьте углы участка. Enter — замкнуть контур, Esc — отменить.",
+        }[self.kind_key()])
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -196,56 +216,94 @@ class MeasureTool:
         self.texts: dict = {}
         self._pending: set = set()
         self.last_seg_pt: float | None = None
+        self._scale_pid = None
+        self._scale_pending = set()
+        self.closed = False
         panel.changed.connect(self._relabel_all)
+        panel.kind.idToggled.connect(lambda _, on: on and self.cancel())
         panel.calibrate.connect(self.calibrate)
         panel.toDocument.connect(self.to_document)
         panel.clearAll.connect(self.clear_all)
 
     # ------------------------------------------------------------ данные листа
 
-    def _ensure_snap(self, page) -> None:
-        """Масштаб листа — быстрым отдельным запросом (он нужен для подписи сразу),
-        точки привязки — следом: на больших чертежах их сбор занимает секунды."""
-        pid = page.pid
-        if pid in self.snaps or pid in self._pending:
+    def close(self):
+        self.closed = True
+        self.snaps.clear()
+        for kind, pending in (("scale", self._scale_pending), ("snap", self._pending)):
+            for pid in pending:
+                self.tab.service.cancel((kind, id(self), pid))
+            pending.clear()
+
+    def show_scale(self, page):
+        if self.closed or page is None or self._scale_pid == page.pid:
+            return
+        self._scale_pid = page.pid
+        if page.pid in self.vps:
+            self._update_file_scale(page.pid)
+        else:
+            self.panel.file_scale.setText("Проверяем масштаб листа…")
+            self._request_scale(page.pid)
+
+    def _request_scale(self, pid):
+        # При прокрутке читаем только масштаб. Индекс точек нужен при наведении.
+        if self.closed or pid in self.vps or pid in self._scale_pending:
             return
         ref = self.tab.model.page_ref(pid)
-        self._pending.add(pid)
+        if ref is None:
+            return
+        self._scale_pending.add(pid)
         import pymupdf as fitz
 
-        def got_scale(res, pid=pid):
+        def got_scale(res):
+            self._scale_pending.discard(pid)
+            if self.closed or pid not in self.tab.view.items_by_pid:
+                return
             self.vps[pid] = [{"rect": fitz.Rect(v["rect"]), "scale": v["scale"]} for v in res[2]]
             self.texts[pid] = res[3]
-            self._update_file_scale(pid)
-            self._relabel_all()               # измерения, сделанные до ответа, — в метрах
+            if self._scale_pid == pid:
+                self._update_file_scale(pid)
+            self._relabel_all()
             if self.pts and self.page is not None and self.page.pid == pid:
                 self._draw_live(None)
 
-        def got_snap(res, pid=pid):
-            self._pending.discard(pid)
-            self.snaps[pid] = _Grid(res[2])
-            if pid not in self.vps:
-                got_scale(("scale", None, res[3], []), pid)
-
-        def fail(msg, pid=pid):
-            self._pending.discard(pid)
-            self.snaps[pid] = _Grid([])
-            self.vps.setdefault(pid, [])
-
         self.tab.service.submit("scale", (ref["src"], ref["idx"]), sids=[ref["src"]], priority=-6,
-                                callback=got_scale)
+                                key=("scale", id(self), pid), callback=got_scale,
+                                errback=lambda _: got_scale(("scale", None, [], [])))
+
+    def _ensure_snap(self, page):
+        pid = page.pid
+        self._request_scale(pid)
+        if self.closed or not self.panel.snap.isChecked() or pid in self.snaps or pid in self._pending:
+            return
+        ref = self.tab.model.page_ref(pid)
+        if ref is None:
+            return
+        self._pending.add(pid)
+
+        def got_snap(res):
+            self._pending.discard(pid)
+            if self.closed or pid not in self.tab.view.items_by_pid:
+                return
+            # До 400 тыс. пар координат на чертёж. Не храним все листы проекта.
+            limit = 1 if ECONOMY else 3
+            while len(self.snaps) >= limit:
+                del self.snaps[next(iter(self.snaps))]
+            self.snaps[pid] = _Grid(res[2])
+
         self.tab.service.submit("snap", (ref["src"], ref["idx"]), sids=[ref["src"]], priority=-4,
-                                callback=got_snap, errback=fail)
+                                key=("snap", id(self), pid), callback=got_snap,
+                                errback=lambda _: got_snap(("snap", None, [])))
 
     def _update_file_scale(self, pid) -> None:
         vps = [v for v in self.vps.get(pid, []) if v["scale"] != 1]
         if vps:
-            self.panel.file_scale.setText("В файле указан масштаб: " + ", ".join(f"1:{v['scale']:g}" for v in vps) +
-                                          " (видовой экран AutoCAD). В режиме «авто» он и используется.")
+            scales = dict.fromkeys(f"1:{v['scale']:g}" for v in vps)
+            self.panel.file_scale.setText("Из AutoCAD   ·   " + ", ".join(scales))
             return
         n, why = M.sheet_scale(self.texts.get(pid, []))
         if n:
-            self.panel.file_scale.setText(f"Масштаб 1:{n:g} — {why}. В режиме «авто» он и используется.")
+            self.panel.file_scale.setText(f"По надписи на листе   ·   1:{n:g}")
         elif why:
             self.panel.file_scale.setText(why[0].upper() + why[1:] + " — выберите нужный или откалибруйте.")
         else:
@@ -299,11 +357,14 @@ class MeasureTool:
         self._mark = it
 
     def click(self, page, lp: QPointF, e) -> None:
+        self.show_scale(page)
         self._ensure_snap(page)
         if self.page is not None and page is not self.page:
             self.cancel()
         self.page = page
         pt = self._point(page, lp, e)
+        if self.pts and math.dist(pt, self.pts[-1]) < 1e-6:
+            return
         self.pts.append(pt)
         if self.panel.kind_key() == "dist" and len(self.pts) == 2:
             self.finish()
@@ -337,7 +398,10 @@ class MeasureTool:
 
     def cancel(self) -> None:
         self._clear_live()
+        self._snap_mark(None, None)
         self.pts = []
+        self.page = None
+        self._show_result()
 
     def clear_all(self) -> None:
         self.cancel()
@@ -381,10 +445,15 @@ class MeasureTool:
             for it in m["items"]:
                 if isinstance(it, QGraphicsSimpleTextItem):
                     it.setText(main)
+        self._show_result()
+
+    def _show_result(self):
+        main, sub = "", ""
         if self.done:
-            main, sub = self.label(self.done[-1]["pid"], self.done[-1]["pts"], self.done[-1]["kind"])
-            self.panel.result.setText(main)
-            self.panel.sub.setText(sub)
+            last = self.done[-1]
+            main, sub = self.label(last["pid"], last["pts"], last["kind"])
+        self.panel.result.setText(main)
+        self.panel.sub.setText(sub)
 
     # ------------------------------------------------------------ рисование
 
@@ -462,7 +531,7 @@ class MeasureTool:
         items.append(self._text_item(page, main, mid))
         m["items"] = items
 
-    def rebuild(self) -> None:
+    def rebuild(self, structure=False) -> None:
         """После перестроения листов (масштаб, повороты) — перерисовать."""
         self._clear_live()
         if self.page is not None and self.page.scene() is None:
@@ -477,14 +546,28 @@ class MeasureTool:
                     it.scene().removeItem(it)
             self._draw_done(m)
 
+        if structure:
+            if self._scale_pid not in self.tab.view.items_by_pid:
+                self._scale_pid = None
+            self._relabel_all()
+            self._snap_mark(None, None)
+            for cache in (self.vps, self.snaps, self.texts):
+                for pid in cache.keys() - self.tab.view.items_by_pid.keys():
+                    del cache[pid]
+        if self.pts:
+            self._draw_live(None)
+
     # ------------------------------------------------------------ калибровка и запись в PDF
 
     def calibrate(self) -> None:
         last = next((m for m in reversed(self.done) if m["kind"] == "dist"), None)
         if last is None:
-            self.tab.toast("Сначала измерьте отрезок известной длины (режим «Расстояние»)")
+            self.tab.toast("Сначала измерьте отрезок известной длины (режим «Длина»)")
             return
         pt_len = M.length(last["pts"])
+        if pt_len <= 1e-6:
+            self.tab.toast("Для калибровки выберите две разные точки")
+            return
         real, ok = QInputDialog.getDouble(self.tab, "Калибровка", "Длина этого отрезка в натуре, м:", 10.0,
                                           0.001, 1e7, 3)
         if not ok or real <= 0:

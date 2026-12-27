@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import tempfile
 
@@ -20,6 +21,58 @@ COMPRESS = {
 }
 
 
+def _form_selection(doc, order):
+    """Сохраняем дерево только тех полей, виджеты которых попадут в новый PDF.
+
+    select() меняет и косвенные массивы /Kids. Самой ссылки на /AcroForm
+    недостаточно для полей с несколькими виджетами.
+    """
+    cat = doc.pdf_catalog()
+    if doc.xref_get_key(cat, "AcroForm/XFA")[0] != "null" and len(order) < len(doc):
+        raise ValueError("Часть динамической формы XFA нельзя извлечь без потери данных.")
+    keep, children, roots = set(), {}, {}
+    for index in order:
+        for xref, kind, _ in doc[index].annot_xrefs():
+            if kind != fitz.PDF_ANNOT_WIDGET:
+                continue
+            seen = set()
+            while xref not in keep:
+                seen.add(xref)
+                keep.add(xref)
+                typ, parent = doc.xref_get_key(xref, "Parent")
+                if typ != "xref":
+                    roots[xref] = None
+                    break
+                parent = int(parent.split()[0])
+                if parent in seen:
+                    raise ValueError("В документе повреждены связи полей формы.")
+                children.setdefault(parent, {})[xref] = None
+                xref = parent
+    if not roots:
+        return None
+
+    def filtered(xref, name, allowed):
+        kind, value = doc.xref_get_key(xref, name)
+        if kind == "xref":
+            value = doc.xref_object(int(value.split()[0]))
+        # Сохраняем исходную последовательность, включая порядок радиокнопок.
+        refs = {int(n): None for n in re.findall(r"(\d+)\s+\d+\s+R", value) if int(n) in allowed}
+        if name != "AcroForm/CO":
+            refs.update(allowed)
+        return "[" + " ".join(f"{n} 0 R" for n in refs) + "]"
+
+    fields = filtered(cat, "AcroForm/Fields", roots)
+    kids = {xref: filtered(xref, "Kids", refs) for xref, refs in children.items()}
+    co = None
+    if doc.xref_get_key(cat, "AcroForm/CO")[0] != "null":
+        co = filtered(cat, "AcroForm/CO", keep)
+    kind, value = doc.xref_get_key(cat, "AcroForm")
+    # xref_set_key не меняет вложенный ключ через косвенную ссылку.
+    if kind == "xref":
+        value = doc.xref_object(int(value.split()[0]), compressed=True)
+    return value, fields, kids, co
+
+
 def _select(doc, order, extract):
     # MuPDF select() пересоздаёт каталог. Сохраняем исходные ссылки на
     # файлы (включая /Desc, /UF, /Params), без повторной упаковки потоков.
@@ -30,16 +83,19 @@ def _select(doc, order, extract):
             kind, value = doc.xref_get_key(cat, key)
             if kind != "null":
                 saved[key] = value
-    if not extract and doc.is_form_pdf:
-        # Перед возвратом дерева убираем из него виджеты исключённых листов.
-        for i in sorted(set(range(doc.page_count)) - set(order)):
-            page = doc[i]
-            for widget in list(page.widgets()):
-                page.delete_widget(widget)
-        kind, form = doc.xref_get_key(cat, "AcroForm")
-        if kind != "null":
-            saved["AcroForm"] = form
+    form = _form_selection(doc, order) if doc.is_form_pdf else None
     doc.select(order)
+    if form:
+        value, fields, kids, co = form
+        cat = doc.pdf_catalog()
+        doc.xref_set_key(cat, "AcroForm", value)
+        doc.xref_set_key(cat, "AcroForm/Fields", fields)
+        if co is not None:
+            doc.xref_set_key(cat, "AcroForm/CO", co)
+        for xref, array in kids.items():
+            doc.xref_set_key(xref, "Kids", array)
+        if not doc.is_form_pdf:
+            raise ValueError("Не удалось сохранить поля формы. Исходный PDF не изменён.")
     for key, value in saved.items():
         doc.xref_set_key(doc.pdf_catalog(), key, value)
 
