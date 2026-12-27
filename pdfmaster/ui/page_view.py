@@ -27,7 +27,7 @@ from . import qtfonts
 
 GAP = 18.0          # промежуток между листами, пт
 MARGIN = 24.0
-MAX_BASE_PIX = 4e6 if ECONOMY else 14e6  # больше — дорисовываем видимую часть отдельной плиткой
+MAX_BASE_PIX = 4e6 if ECONOMY else 10e6  # больше — дорисовываем видимую часть отдельной плиткой
 SEL = QColor(47, 111, 214)
 HOVER = QColor(47, 111, 214, 46)
 
@@ -423,6 +423,16 @@ class ObjItem(QGraphicsObject):
         d = self._drag
         self._drag = None
         if d and d["moved"]:
+            if self.obj["t"] == "text":
+                src = self.view.model.src_page(self.page.ref)
+                self.obj["wrap_width"] = B.text_width(self.obj, src.rect * src.derotation_matrix)
+                if not B.fits_sheet(src, self.obj):
+                    self.obj.clear()
+                    self.obj.update(d["o0"])
+                    self.sync()
+                    self.view.tab.update_props()
+                    self.view.tab.toast("Надпись не помещается на листе. Выберите другое место или размер")
+                    return
             self.view.model.commit()
             self.view.tab.after_change(pages=[self.page.pid])
 
@@ -621,13 +631,14 @@ class PageView(QGraphicsView):
         page = self.items_by_pid.get(pid)
         if page is None:
             return
-        want = {o["id"] for o in self.model.page_objs(pid) if o["t"] in ("image", "text")}
+        hidden = B.erased_objects(self.model.page_objs(pid))
+        want = {o["id"] for o in self.model.page_objs(pid) if o["t"] in ("image", "text")} - hidden
         for oid in [k for k, v in self.obj_items.items() if v.page is page and k not in want]:
             it = self.obj_items.pop(oid)
             if it.scene():
                 self.scene().removeItem(it)
         for o in self.model.page_objs(pid):
-            if o["t"] not in ("image", "text"):
+            if o["id"] not in want:
                 continue
             it = self.obj_items.get(o["id"])
             if it is None:
@@ -717,7 +728,7 @@ class PageView(QGraphicsView):
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
         if self.fit:
-            QTimer.singleShot(0, self.apply_fit)
+            QTimer.singleShot(0, self, self.apply_fit)
         self.schedule_render()
 
     def wheelEvent(self, e) -> None:
@@ -850,7 +861,9 @@ class PageView(QGraphicsView):
 
     def _evict(self, vc: QRectF, keep: set) -> None:
         """Далёкие от экрана листы держим в памяти уменьшенными (иначе сотни листов съедят гигабайты)."""
-        far = vc.height() * 4
+        far = vc.height() * (2 if ECONOMY else 4)
+        limit = (12 if ECONOMY else 40) * 1024**2
+        distant = []
         for pid in self.order:
             if pid in keep:
                 continue
@@ -865,6 +878,12 @@ class PageView(QGraphicsView):
                 it.base = it.base.scaled(max(1, int(it.base.width() * k)), max(1, int(it.base.height() * k)),
                                          Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
                 it.base_scale = target
+            distant.append((abs(it.y() + it.h/2 - vc.center().y()), pid, it))
+        for _, _, it in sorted(distant):
+            limit -= it.base.width() * it.base.height() * 4
+            if limit < 0:
+                it.base = it.base_key = None
+                it.base_scale = 0.
 
     def _submit(self, it: PageItem, key, ref, objs, skip, scale, clip, prio, jobkey) -> None:
         aids = []
@@ -874,7 +893,10 @@ class PageView(QGraphicsView):
         tab = self.tab
 
         def done(res, it=it, key=key, scale=scale, clip=clip, kind=jobkey[0]):
-            if it.scene() is None:
+            if it.scene() is None or it.content_key() != key:
+                return
+            if abs(it.y() + it.h/2 - self.mapToScene(self.viewport().rect()).boundingRect().center().y()) > (
+                    it.h/2 + (self.viewport().height() * 2 + 600)/max(.01, self.zoom)):
                 return
             img = _qimage(res)
             if clip is None:
@@ -1288,6 +1310,14 @@ class PageView(QGraphicsView):
                         return
                     self.tab.scan_dialog(page, rr)
                     return
+                try:
+                    B.check_fields(self.model.src_page(page.ref), rr)
+                    if B.partial_object(self.model.page_objs(page.pid), rr):
+                        raise ValueError("Рамка захватывает часть добавленного объекта. Обведите его целиком "
+                                         "или удалите через «Выбор».")
+                except ValueError as exc:
+                    QMessageBox.warning(self, "Проверьте границы удаления", str(exc))
+                    return
                 o = self.model.add_obj(page.pid, {"t": "erase", "rect": [rr.x0, rr.y0, rr.x1, rr.y1], "white": self.tab.erase_white_default})
                 self.tab.after_change(pages=[page.pid])
                 self.select(o["id"])
@@ -1509,7 +1539,12 @@ class PageView(QGraphicsView):
         if sess.kind == "text":
             ed.setRotation(page.disp_angle(o.get("angle", 0)))
             ed.setPos(page.to_disp(o["x"], o["y"]))
-            ed.setTextWidth(-1)
+            src = self.model.src_page(page.ref)
+            o["wrap_width"] = B.text_width(o, src.rect * src.derotation_matrix)
+            opt = ed.document().defaultTextOption()
+            opt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+            ed.document().setDefaultTextOption(opt)
+            ed.setTextWidth(o["wrap_width"])
             return
         if sess.kind == "para":
             g = B.para_geometry(o["lines"])
@@ -1561,7 +1596,7 @@ class PageView(QGraphicsView):
             lim = ln.get("limit")
             if lim and sess.editor.document().idealWidth() > lim + 1.0:
                 sess._autowrap = True
-                QTimer.singleShot(0, lambda s=sess: self._auto_paragraph(s))
+                QTimer.singleShot(0, self, lambda s=sess: self._auto_paragraph(s))
 
     def _auto_paragraph(self, sess: EditSession) -> None:
         if self.editing is not sess or sess.kind != "line" or sess.editor._done:
@@ -1604,6 +1639,10 @@ class PageView(QGraphicsView):
                         changed = True
                 else:
                     o["text"] = text
+                    if not B.fits_sheet(self.model.src_page(page.ref), o):
+                        self.tab.toast("Надпись выходит за край листа. Уменьшите шрифт или сократите текст")
+                        ed.setFocus()
+                        return False
                     if sess.is_new:
                         self.model.add_obj(sess.pid, o)
                         changed = True

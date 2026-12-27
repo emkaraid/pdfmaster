@@ -268,3 +268,62 @@ def test_recent_documents_fit_small_screen_and_page_focus(app, window, fx, monke
     QTest.keyClick(spin, Qt.Key_Return)
     pump(app, .08)
     assert window.tab().view.current_page() == 4 and window.tab().view.hasFocus()
+
+
+def test_resize_does_not_hide_print_or_search(app, window, fx):
+    win = window
+    win.open_paths([fx["pages"]])
+    seen = {}
+    for width in (1100, 900, 960, 850, 845, 900, 1093, 1040):
+        win.resize(width, 600)
+        pump(app, .08)
+        for action in (win.a_print, win.a_find, win.a_optimize):
+            b = win.toolbar.widgetForAction(action)
+            assert b.isVisible() and win.toolbar.rect().contains(b.geometry()), (width, action.text())
+        state = (win.toolbar.widgetForAction(win.a_modes["edit"]).toolButtonStyle(), win.tab().thumbs.isVisible())
+        assert state == seen.setdefault(width, state)
+        assert state[1] == (win.width() >= 1050)
+
+
+def test_search_changed_query_and_clear(app, window, fx):
+    tab = window.open_paths([fx["pages"]])
+    tab.open_search()
+    bar = tab.searchbar
+    bar.edit.setText("Лист")
+    bar._enter()
+    assert pump(app, until=lambda: len(tab._search["flat"]) == 6)
+    bar.edit.setText("ABCDXYZ")
+    assert not bar.count.text() and not tab._search["flat"]
+    tab.search_step(1)
+    assert pump(app, until=lambda: bar.count.text() == "не найдено")
+    bar.edit.setText("Лист")
+    tab.search_step(-1)
+    bar.edit.clear()
+    pump(app)
+    assert not bar.count.text() and not tab._search["results"] and not bar.isHidden()
+
+
+@pytest.mark.parametrize("ranges", ["1-2,1-2,3", "3,3-3", "1-конец,1-6"])
+def test_split_blocks_identical_output_names(app, ranges):
+    dlg = SplitDialog(6)
+    dlg.ranges.setText(ranges)
+    dlg._ok()
+    assert not dlg.result() and "повтор" in dlg.err.toolTip()
+    dlg.ranges.setText("1-2,2-3")
+    dlg._ok()
+    assert dlg.result() and len(dlg.parts) == 2
+
+
+def test_close_with_pending_fit(app, window, fx, monkeypatch):
+    """После удаления вкладки отложенное масштабирование больше не вызывается."""
+    errors = []
+    monkeypatch.setattr("sys.excepthook", lambda typ, exc, tb: errors.append(exc))
+    tab = window.open_paths([fx["pages"]])
+    pump(app, 0.1)
+    tab.open_search()
+    tab.close_search()
+    tab.view.resize(tab.view.width() - 10, tab.view.height())
+    window.close_tab(window.tabs.indexOf(tab))
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    pump(app, 0.1)
+    assert not errors

@@ -23,19 +23,14 @@ APP_TITLE = "PDFMaster"
 
 # Что делать в каждом режиме — одной строкой внизу окна, пока режим включён.
 MODE_HINTS = {
-    "select": ("Выбор", ("Протяните по тексту — выделение, ⌘C — копировать. Подписи и печати двигаются мышью, "
-                         "на пустом месте лист тянется «рукой».")),
-    "edit": ("Правка текста", ("Наведите на строку и кликните — правка на месте. Enter или Esc — готово, ⌘Z — вернуть как было. "
-                               "Длинный текст сам переносится по абзацу.")),
-    "scan": ("Правка скана", "Обведите слово или цифры. Нажмите на исправление, чтобы изменить его. Esc — выход."),
-    "addtext": ("Новый текст", "Кликните в любое место листа и печатайте. Enter — новая строка, Esc — готово."),
-    "erase": ("Стереть", "Обведите рамкой, что убрать: текст, картинки и линии внутри рамки удалятся."),
-    "stamp": ("Подпись и печать", ("Выберите подпись справа и кликните на листе. Угол — размер, "
-                                   "кружок сверху — поворот.")),
-    "measure": ("Линейка", ("Кликните в начало и конец. Для ломаной и площади — несколько кликов, "
-                            "двойной клик — готово. ⇧ — угол кратно 15°.")),
-    "organize": ("Листы", ("Перетаскивайте листы мышью. Наведите на лист для поворота или удаления. "
-                           "Двойной клик открывает лист.")),
+    "select": ("Выбор", "Выделите текст для копирования (⌘C). Тяните за пустое место для прокрутки."),
+    "edit": ("Правка текста", "Нажмите на строку. Enter или Esc — готово, ⌘Z — отменить."),
+    "scan": ("Правка скана", "Нажмите на замену для повторной правки. ⌘Z — отменить, Esc — выйти."),
+    "addtext": ("Новый текст", "Кликните на листе. Enter — новая строка, Esc — готово."),
+    "erase": ("Стереть", "Обведите область целиком. ⌘Z — вернуть удалённое."),
+    "stamp": ("Подпись и печать", "Тяните за угол для изменения размера, за кружок сверху — для поворота."),
+    "measure": ("Линейка", "Отметьте точки. Двойной клик — завершить, ⇧ — шаг угла 15°."),
+    "organize": ("Листы", "Перетащите для перестановки. Двойной клик — открыть лист."),
 }
 
 
@@ -594,20 +589,20 @@ class MainWindow(QMainWindow):
         self._fit_toolbar()
 
     def _fit_toolbar(self) -> None:
-        layout = ("small" if self.width() < 1050 else "medium" if self.width() < 1185
+        layout = ("mini" if self.width() < 955 else "small" if self.width() < 1050 else "medium" if self.width() < 1185
                   else "compact" if self.width() < 1330 else "full")
         if layout == self._toolbar_layout:
             return
         self._toolbar_layout = layout
-        self.toolbar.setProperty("compact", layout in ("medium", "small"))
-        self.toolbar.setIconSize(QSize(20, 20) if layout in ("medium", "small") else QSize(23, 23))
+        self.toolbar.setProperty("compact", layout in ("medium", "small", "mini"))
+        self.toolbar.setIconSize(QSize(20, 20) if layout in ("medium", "small", "mini") else QSize(23, 23))
         for button in self.toolbar.findChildren(QToolButton):
             button.style().unpolish(button)
             button.style().polish(button)
         for a in self._toolbar_buttons:
             compact = layout != "full"
             labelled = (self.a_modes["edit"], self.a_modes["scan"], self.a_modes["addtext"])
-            icon_only = ((layout == "small" and (a not in labelled or self.width() < 955))
+            icon_only = (layout == "mini" or (layout == "small" and a not in labelled)
                          or (layout == "medium" and a not in labelled)
                          or (compact and a in (self.a_open, self.a_save)))
             w = self.toolbar.widgetForAction(a)
@@ -616,7 +611,8 @@ class MainWindow(QMainWindow):
                 w.setCursor(Qt.PointingHandCursor)
                 w.ensurePolished()
                 label_width = 22 if icon_only else w.fontMetrics().horizontalAdvance(a.iconText())
-                w.setMinimumWidth(label_width + (32 if a is self.a_save else 18))
+                padding = 12 if layout == "mini" else 18
+                w.setMinimumWidth(label_width + padding + (14 if a is self.a_save else 0))
 
     def _build_status(self) -> None:
         sb = self.statusBar()
@@ -719,7 +715,8 @@ class MainWindow(QMainWindow):
         close.setObjectName("tabClose")
         close.setIcon(icons.icon("close"))
         close.setIconSize(QSize(16, 16))
-        close.setFixedSize(24, 24)
+        close.setFixedSize(26, 26)
+        close.setAccessibleName("Закрыть вкладку")
         close.setCursor(Qt.PointingHandCursor)
         close.setToolTip("Закрыть вкладку (⌘W)")
         close.clicked.connect(lambda _=False, t=t: self.close_tab(self.tabs.indexOf(t)))
@@ -1030,10 +1027,12 @@ class MainWindow(QMainWindow):
     def _fit_panels(self):
         layout = self.ctx.settings.value("view/layout", "auto")
         compact = layout == "compact" or (layout == "auto" and self.width() < 1100)
-        if self._compact_panels == compact:
+        show_thumbs = not compact or self.width() >= 1050
+        if self._compact_panels == compact and self._auto_thumbs == show_thumbs:
             return
+        self._auto_thumbs = show_thumbs
         self._compact_panels = compact
-        self.a_thumbs.setChecked(not compact or self.width() >= 1050)
+        self.a_thumbs.setChecked(show_thumbs)
         self.a_side.setChecked(not compact or self._current_mode() != "select")
         self._toggle_thumbs()
         self._toggle_side()

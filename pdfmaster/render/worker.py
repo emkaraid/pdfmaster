@@ -52,8 +52,8 @@ class Worker:
     def __init__(self):
         self.sources: dict[str, Source] = {}
         self.assets: dict[str, bytes] = {}
-        self.dls = _LRU(6 if ECONOMY else 24)      # (sid, idx) -> DisplayList
-        self.baked = _LRU(2 if ECONOMY else 8, lambda hit: hit[0].close())
+        self.dls = _LRU(5 if ECONOMY else 16)      # (sid, idx) -> DisplayList
+        self.baked = _LRU(2 if ECONOMY else 5, lambda hit: hit[0].close())
         try:
             fitz.TOOLS.set_aa_level(8)
         except Exception:
@@ -115,6 +115,8 @@ class Worker:
                     src.doc.close()
             for aid in aids:
                 self.assets.pop(aid, None)
+            if sids:
+                fitz.TOOLS.store_shrink(100 if not self.sources else 50)
             return None
         if kind == "src":
             _, sid, name, data, password = msg
@@ -244,6 +246,8 @@ def worker_main(conn) -> None:
     while True:
         try:
             msg = conn.recv()
+            if msg and msg[0] == "source_bytes":
+                msg = ("src", msg[1], msg[2], conn.recv_bytes(), msg[3])
         except (EOFError, OSError):
             break
         if msg is None:

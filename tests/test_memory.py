@@ -309,3 +309,64 @@ def test_missing_stamp_fails_before_save(renderer, tmp_path):
     path = tmp_path / "output.pdf"
     renderer.submit("save", (m.job_state(), str(path), {}, None), errback=errors.append)
     assert errors and not path.exists()
+
+
+def test_worker_count_memory_tiers():
+    from pdfmaster.render.budget import worker_count
+    assert worker_count(12, 8 * 1024**3) == 1
+    assert worker_count(2, 16 * 1024**3) == 1
+    assert worker_count(12, 32 * 1024**3) == 2
+
+
+def test_thumbnail_memory_bounded(app, monkeypatch):
+    from PySide6.QtGui import QPixmap
+    from pdfmaster.ui import thumbs
+    monkeypatch.setattr(thumbs, "THUMB_BYTES", 800)
+    view = thumbs.ThumbPanel(None)
+    try:
+        for i in range(50):
+            view._remember(i, str(i), QPixmap(10, 10))
+        assert list(view._pix) == [48, 49]
+    finally:
+        view.deleteLater()
+
+
+def test_last_source_purges_worker_cache(monkeypatch):
+    import pdfmaster.render.worker as worker
+    events = []
+    monkeypatch.setattr(worker.fitz.TOOLS, "store_shrink", events.append)
+    w = worker.Worker()
+    w.handle(("src", "sid", "test.pdf", blank_pdf(100, 100), None))
+    w.handle(("render", 1, "sid", 0, 0, [], [], 1, None))
+    assert w.dls
+    w.handle(("release", ["sid"], []))
+    assert not w.dls and not w.sources and events == [100]
+
+
+def test_large_source_shared_between_render_jobs(app, monkeypatch):
+    monkeypatch.setattr(service, "LARGE_PDF", 1)
+    pool = service.RenderService(workers=2)
+    try:
+        pool.add_source("big", "big.pdf", blank_pdf(100, 100), None)
+        done = []
+        for _ in range(6):
+            pool.submit("render", ("big", 0, 0, [], [], 1., None), sids=["big"], callback=done.append)
+        wait_for(lambda: len(done) == 6)
+        assert len(pool._procs) == 1
+        pool.submit("ping", (), callback=done.append)
+        pool.submit("ping", (), callback=done.append)
+        wait_for(lambda: len(done) == 8)
+        assert len(pool._procs) == 2
+    finally:
+        pool.shutdown()
+
+
+def test_worker_shutdown_uses_normal_exit(app):
+    pool = service.RenderService(workers=1)
+    result = []
+    pool.submit("ping", (), callback=result.append)
+    try:
+        wait_for(lambda: result)
+    finally:
+        pool.shutdown()
+    assert pool._procs[0].proc.exitcode == 0

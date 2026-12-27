@@ -25,6 +25,9 @@ from .worker import worker_main
 WORKER_ASSET_BYTES = (16 if ECONOMY else 64) * 1024**2
 
 
+LARGE_PDF = 24 * 1024**2
+
+
 class _Proc:
     def __init__(self, ctx, idx: int, on_result):
         self.idx = idx
@@ -57,7 +60,12 @@ class _Proc:
 
     def send(self, msg) -> None:
         with self.lock:
-            self.conn.send(msg)
+            if msg and msg[0] == "src" and len(msg[3]) >= LARGE_PDF:
+                # Сериализовать десятки МБ вместе с командой не нужно.
+                self.conn.send(("source_bytes", msg[1], msg[2], msg[4]))
+                self.conn.send_bytes(msg[3])
+            else:
+                self.conn.send(msg)
 
 
 class RenderService(QObject):
@@ -84,7 +92,8 @@ class RenderService(QObject):
         self._cbs: dict[int, tuple] = {}
         self._stopping = False
         self._arrived.connect(self._on_arrived)
-        self._procs = [_Proc(self._ctx, i, self._from_thread) for i in range(n)]
+        self._limit = n
+        self._procs = [_Proc(self._ctx, 0, self._from_thread)]
 
     def shutdown(self) -> None:
         if self._stopping:
@@ -216,7 +225,7 @@ class RenderService(QObject):
             sids = {r["src"] for r in state["pages"]} | {state["main"]}
             if msg_kind != "save" and args[1]:
                 sids.add(args[1])
-        elif msg_kind in ("render", "search", "lines") and (self._heap or all(p.busy for p in self._procs)):
+        elif msg_kind in ("render", "search", "lines") and (self._heap or any(p.busy for p in self._procs)):
             # Объекты правок в интерфейсе могут измениться до отправки в процесс.
             args = copy.deepcopy(args)
         rid = next(self._ids)
@@ -255,6 +264,16 @@ class RenderService(QObject):
         for k in [k for k in self._by_key if isinstance(k, tuple) and k[:len(prefix)] == prefix]:
             self.cancel(k)
 
+    def _wait_for_source(self, job, idle):
+        if len(job["sids"]) != 1 or job["kind"] not in ("render", "lines", "scale", "profile", "scan"):
+            return False
+        sid = job["sids"][0]
+        if sid not in self._sources or len(self._sources[sid][1]) < LARGE_PDF:
+            return False
+        return (not any(sid in p.sids for p in idle)
+                and any(sid in p.sids and p.busy and p.busy["kind"] in ("render", "lines", "scale", "profile")
+                        for p in self._procs))
+
     def _pump(self) -> None:
         if self._stopping:
             return
@@ -263,18 +282,35 @@ class RenderService(QObject):
             self._heap = [entry for entry in self._heap if entry[2]["alive"]]
             heapq.heapify(self._heap)
             self._discarded = 0
-        for p in self._procs:
-            if p.busy is not None:
-                continue
+        while self._heap:
+            idle = [p for p in self._procs if p.busy is None]
+            if not idle and len(self._procs) >= self._limit:
+                return
+            deferred = []
             job = None
             while self._heap:
-                _, _, j = heapq.heappop(self._heap)
-                if j["alive"]:
-                    job = j
-                    break
-                self._discarded -= 1
+                entry = heapq.heappop(self._heap)
+                j = entry[2]
+                if not j["alive"]:
+                    self._discarded -= 1
+                    continue
+                # Миниатюры и растр одного тяжёлого скана используют одну
+                # копию. Долгий поиск и сохранение не блокируют отрисовку.
+                if (j["kind"] == "recent" and not idle) or self._wait_for_source(j, idle):
+                    deferred.append(entry)
+                    continue
+                job = j
+                break
+            for entry in deferred:
+                heapq.heappush(self._heap, entry)
             if job is None:
                 return
+            if not idle:
+                p = _Proc(self._ctx, max(proc.idx for proc in self._procs) + 1, self._from_thread)
+                self._procs.append(p)
+            else:
+                p = min(idle, key=lambda proc: sum(len(self._sources[sid][1]) for sid in job["sids"]
+                                                   if sid in self._sources and sid not in proc.sids))
             if job["key"] is not None and self._by_key.get(job["key"]) is job:
                 del self._by_key[job["key"]]
             # Без PNG печать может исчезнуть из результата без ошибки в BakeContext.
@@ -302,6 +338,7 @@ class RenderService(QObject):
                 self._restart(p)
                 self._fail(job["rid"], f"исполнитель недоступен: {e}")
                 QTimer.singleShot(0, self, self._pump)
+                return
 
     def _restart(self, p: _Proc) -> None:
         i = self._procs.index(p)

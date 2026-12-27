@@ -373,11 +373,15 @@ def show_result(parent, path, before, info, suggest_scans):
     title = QLabel(saving_summary(before, after))
     title.setProperty("role", "title")
     layout.addWidget(title)
-    layout.addWidget(QLabel(f"{fmt_size(before)}   →   {fmt_size(after)}" if before else fmt_size(after)))
+    sizes = QLabel(f"{fmt_size(before)}   →   {fmt_size(after)}" if before else fmt_size(after))
+    sizes.setObjectName("sizeChange")
+    sizes.setAlignment(Qt.AlignCenter)
+    layout.addWidget(sizes)
     name = QLabel()
     name.setTextFormat(Qt.PlainText)
     name.setText(name.fontMetrics().elidedText(os.path.basename(path), Qt.ElideMiddle, 390))
     name.setToolTip(path)
+    name.setTextInteractionFlags(Qt.TextSelectableByMouse)
     layout.addWidget(name)
     if info.get("target"):
         cap = info["target"] // 1_000_000

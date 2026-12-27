@@ -325,7 +325,7 @@ class SplitDialog(QDialog):
         self.err.setWordWrap(True)
         self.ranges.textChanged.connect(self.err.clear)
         self.by_n.toggled.connect(self.err.clear)
-        self.err.setStyleSheet("color: #c0262d;")
+        self.err.setObjectName("inputError")
         lay.addWidget(self.err)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("Разделить…")
@@ -339,7 +339,15 @@ class SplitDialog(QDialog):
         from ..core import ops
         try:
             if self.by_ranges.isChecked():
-                self.parts = ops.parse_ranges(self.ranges.text(), self.count)
+                parts = ops.parse_ranges(self.ranges.text(), self.count)
+                seen = set()
+                for part in parts:
+                    key = (part[0], part[-1])
+                    if key in seen:
+                        label = str(part[0] + 1) if len(part) == 1 else f"{part[0] + 1}–{part[-1] + 1}"
+                        raise ValueError(f"Группа «{label}» повторяется. Уберите повтор.")
+                    seen.add(key)
+                self.parts = parts
             else:
                 self.parts = ops.every_n(self.count, self.n.value())
         except ValueError as e:

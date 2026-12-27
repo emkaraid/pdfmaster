@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import pymupdf as fitz
@@ -769,6 +770,39 @@ def text_obj_style(o: dict) -> Style:
                  fontfile=F.substitute_file("", 0, o.get("text", ""), family=fam, bold=bold, italic=italic))
 
 
+def text_width(o, sheet):
+    """Свободное место по направлению строки на неповёрнутом листе."""
+    a = math.radians(o.get("angle", 0))
+    edges = [(sheet.x0, o["x"], sheet.x1, math.cos(a)), (sheet.y0, o["y"], sheet.y1, math.sin(a))]
+    room = min(((hi if delta > 0 else lo) - pos) / delta
+               for lo, pos, hi, delta in edges if abs(delta) > 1e-6)
+    return max(1., room - 2.)
+
+
+def _text_rows(st, text, width):
+    """Сохраняем явные разрывы и отступы. Длинные коды переносим по символам."""
+    for line in text.split("\n"):
+        if not width or not line:
+            yield line
+            continue
+        start = split = 0
+        used = 0.
+        for i, ch in enumerate(line):
+            advance = st.advance(ch)
+            if used + advance > width and i > start:
+                stop = split if split > start else i
+                yield line[start:stop]
+                start = stop
+                used = st.width(line[start:i])
+                if i > start and used + advance > width:
+                    yield line[start:i]
+                    start, used = i, 0.
+            if ch.isspace():
+                split = i + 1
+            used += advance
+        yield line[start:]
+
+
 def text_obj_layout(o: dict) -> tuple[list[Run], float, float]:
     """Прогоны для объекта «новый текст», а также ширина и высота блока."""
     st = text_obj_style(o)
@@ -779,7 +813,7 @@ def text_obj_layout(o: dict) -> tuple[list[Run], float, float]:
     step = LINE_GAP * st.size
     runs = []
     width = 0.0
-    lines = o.get("text", "").split("\n")
+    lines = list(_text_rows(st, o.get("text", ""), o.get("wrap_width")))
     for k, ln in enumerate(lines):
         off = asc + k * step
         org = (o["x"] + down[0] * off, o["y"] + down[1] * off)
@@ -793,6 +827,22 @@ def text_obj_layout(o: dict) -> tuple[list[Run], float, float]:
             runs.append(Run(st, glyphs, org, d))
     height = (len(lines) - 1) * step + st.size * (st.ascender() - st.descender())
     return runs, width, height
+
+
+def text_bounds(o):
+    runs = text_obj_layout(o)[0]
+    bounds = fitz.Rect()
+    for run in runs:
+        box = _run_bounds(run)
+        if box:
+            bounds |= box * _run_matrix(run)
+    return bounds
+
+
+def fits_sheet(page, o):
+    sheet = page.rect * page.derotation_matrix
+    bounds = text_bounds(o)
+    return bounds.is_empty or (sheet + (-.5, -.5, .5, .5)).contains(bounds)
 
 
 def image_rect(o: dict) -> tuple[fitz.Rect, float]:
@@ -849,13 +899,97 @@ def _bake_measure(page: fitz.Page, o: dict, w: "Writer") -> None:
 # ---------------------------------------------------------------- главное
 
 
+def _erase_box(o):
+    if o["t"] == "image":
+        return image_rect(o)[0]
+    # Метрики строки включают пустой просвет над и под буквами.
+    # Даём небольшой допуск только по высоте и в осях самой строки.
+    bounds = fitz.Rect()
+    for run in text_obj_layout(o)[0]:
+        box = _run_bounds(run)
+        if box:
+            inset = min(run.style.size * .14, box.height / 5)
+            bounds |= (box + (0, inset, 0, -inset)) * _run_matrix(run)
+    return bounds
+
+
+def partial_object(objects, area):
+    hidden = erased_objects(objects)
+    for o in objects:
+        if o["t"] in ("text", "image") and o["id"] not in hidden:
+            box = _erase_box(o)
+            if area.intersects(box) and not area.contains(box):
+                return True
+    return False
+
+
+def erased_objects(objs):
+    """Рамка действует только на созданные до неё объекты. Отмена возвращает их."""
+    areas, hidden = [], set()
+    for o in reversed(objs):
+        if o["t"] == "erase":
+            areas.append(fitz.Rect(o["rect"]))
+        elif areas and o["t"] in ("text", "image"):
+            box = _erase_box(o)
+            if any(area.contains(box) for area in areas):
+                hidden.add(o["id"])
+    return hidden
+
+
+def _fields_in_area(page, areas):
+    # Удаляем целый независимый виджет из /Annots и /AcroForm/Fields.
+    # Групповое поле может хранить значение на другом листе в /Parent.
+    if not areas:
+        return
+    doc = page.parent
+    for widget in list(page.widgets()):
+        if not any(r.intersects(widget.rect) for r in areas):
+            continue
+        if not any(r.contains(widget.rect) for r in areas):
+            raise ValueError("Рамка задевает поле формы. Обведите поле целиком или измените границы.")
+        if (widget.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE
+                or doc.xref_get_key(widget.xref, "Parent")[0] != "null"
+                or doc.xref_get_key(doc.pdf_catalog(), "AcroForm/XFA")[0] != "null"):
+            raise ValueError("Связанное поле или электронную подпись нельзя стереть рамкой. Отмените удаление.")
+        yield widget
+
+
+def check_fields(page, area):
+    list(_fields_in_area(page, [area]))
+
+
+def erase_fields(page, areas):
+    for widget in _fields_in_area(page, areas):
+        ref = widget.xref
+        page.delete_widget(widget)
+        if ref in {w.xref for w in page.widgets()}:
+            raise ValueError("Поле формы не удалено. Сохранение прервано.")
+
+
+@contextmanager
+def _own_redactions(page):
+    # apply_redactions применяет ВСЕ /Redact на странице. На рабочей копии
+    # временно меняем тип старых пометок, сохраняя их xref, оформление и ответы.
+    doc = page.parent
+    old = [x for x, kind, _ in page.annot_xrefs() if kind == fitz.PDF_ANNOT_REDACT]
+    try:
+        for ref in old:
+            doc.xref_set_key(ref, "Subtype", "/Square")
+        yield
+    finally:
+        for ref in old:
+            doc.xref_set_key(ref, "Subtype", "/Redact")
+    if old and not set(old).issubset(x for x, kind, _ in page.annot_xrefs() if kind == fitz.PDF_ANNOT_REDACT):
+        raise ValueError("Не удалось сохранить прежние пометки на удаление. Запись отменена.")
+
+
 def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | None = None,
               finalize: bool = True) -> None:
     """Применяет объекты к листу. skip — id объектов, которые не рисовать
     (например, редактируемый сейчас текст: удаление старого остаётся)."""
     if not objs:
         return
-    skip = skip or set()
+    skip = (skip or set()) | erased_objects(objs)
     pf = F.PageFonts(page)
 
     # 1. Планируем правки текста (до удаления — нужны исходные шрифты листа)
@@ -872,35 +1006,38 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
     # 2. Удаление областей (графика, картинки, текст)
     erase = [o for o in objs if o.get("t") in ("erase", "scan")]
     padded = {}
-    if erase:
-        images = None
-        for o in erase:
-            if o["t"] == "scan" and "asset" in o and o.get("id") not in skip:
-                from .scan_patch import padded_patch
-                if images is None:
-                    images = page.get_image_info()
-                obstacles = (other["rect"] for other in objs if other is not o and "rect" in other)
-                padded[id(o)] = padded_patch(page, o, ctx.assets, images, obstacles)
-        for o in erase:
-            fill = hex_to_rgb(o.get("background", "#ffffff")) if o.get("white", True) else False
-            area = fitz.Rect(o.get("selection", o["rect"]))
-            if o["t"] == "scan":
-                fill = False
-                if "slope" in o:
-                    from .scan_patch import erase_rect
-                    area = erase_rect(o)
-            page.add_redact_annot(area, fill=fill, cross_out=False)
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS,
-                              graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
-                              text=fitz.PDF_REDACT_TEXT_REMOVE)
-    # 3. Удаление старого текста — только сам текст, графика и картинки не трогаются
-    if text_rects:
-        for r in text_rects:
-            if r.is_valid and not r.is_empty:
-                page.add_redact_annot(r, fill=False, cross_out=False)
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
-                              graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-                              text=fitz.PDF_REDACT_TEXT_REMOVE)
+    if erase or text_rects:
+        erase_fields(page, [fitz.Rect(o["rect"]) for o in erase if o["t"] == "erase"])
+        with _own_redactions(page):
+            if erase:
+                images = None
+                for o in erase:
+                    if o["t"] == "scan" and "asset" in o and o.get("id") not in skip:
+                        from .scan_patch import padded_patch
+                        if images is None:
+                            images = page.get_image_info()
+                        obstacles = (other["rect"] for other in objs if other is not o and "rect" in other)
+                        padded[id(o)] = padded_patch(page, o, ctx.assets, images, obstacles)
+                for o in erase:
+                    fill = hex_to_rgb(o.get("background", "#ffffff")) if o.get("white", True) else False
+                    area = fitz.Rect(o.get("selection", o["rect"]))
+                    if o["t"] == "scan":
+                        fill = False
+                        if "slope" in o:
+                            from .scan_patch import erase_rect
+                            area = erase_rect(o)
+                    page.add_redact_annot(area, fill=fill, cross_out=False)
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                                      graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                                      text=fitz.PDF_REDACT_TEXT_REMOVE)
+            # 3. Удаление старого текста — только сам текст, графика и картинки не трогаются
+            if text_rects:
+                for r in text_rects:
+                    if r.is_valid and not r.is_empty:
+                        page.add_redact_annot(r, fill=False, cross_out=False)
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                      graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                                      text=fitz.PDF_REDACT_TEXT_REMOVE)
 
     # 4. Новое содержимое — в порядке создания объектов
     w = Writer(page, ctx)
@@ -912,6 +1049,8 @@ def bake_page(page: fitz.Page, objs: list[dict], ctx: BakeContext, skip: set | N
             for run in plans.get(id(o), []):
                 w.write(run)
         elif t == "text":
+            if o.get("wrap_width") and not fits_sheet(page, o):
+                raise ValueError("Надпись выходит за край листа. Переместите текст или уменьшите размер.")
             runs, _, _ = text_obj_layout(o)
             for run in runs:
                 w.write(run)

@@ -126,8 +126,11 @@ QDialog QGroupBox {{ margin-top: 12px; padding: 14px 10px 8px; border: 1px solid
     border-radius: 10px; background: {t['surface']}; }}
 QDialog QGroupBox::title {{ subcontrol-origin: margin; left: 10px; color: {t['text2']};
     padding: 0 4px; font-weight: 600; }}
-QPushButton:focus {{ border-color: {t['accent']}; }}
+QPushButton:focus {{ border-color: {t['select']}; }}
 QDialog QPushButton:default:enabled {{ background: {t['accent']}; color: white; border-color: {t['accent']}; }}
+QDialog QDialogButtonBox QPushButton {{ min-width: 74px; padding: 7px 13px; }}
+QDialog QDialogButtonBox QPushButton:default {{ font-weight: 600; }}
+QDialog QDialogButtonBox QPushButton:focus {{ border-color: {t['select']}; }}
 QDialog QPushButton:default:hover {{ background: {t['accent_hover']}; }}
 QLabel#scanPreview {{
     background: {t['surface2']}; color: {t['text2']}; border: 1px solid {t['border']}; border-radius: 8px;
@@ -184,7 +187,14 @@ QTabWidget#docTabs QTabBar::tab:selected {{
 }}
 QTabWidget#docTabs QTabBar::tab:hover:!selected {{ background: {t['hover']}; color: {t['text']}; }}
 QToolButton#tabClose {{ border: none; border-radius: 6px; padding: 0; margin: 0 0 0 4px; }}
-QToolButton#tabClose:hover {{ background: {t['pressed']}; }}
+QToolButton#tabClose:hover {{ background: {t['accent_tint2']}; }}
+QFrame#searchBar {{ background: {t['surface']}; border-bottom: 1px solid {t['border']}; }}
+QFrame#searchBar QToolButton {{ border: none; padding: 5px; border-radius: 6px; }}
+QFrame#searchBar QToolButton:hover {{ background: {t['hover']}; }}
+QFrame#searchBar QLabel {{ color: {t['text2']}; }}
+QLabel#sizeChange {{ background: {t['surface2']}; border: 1px solid {t['border']};
+    padding: 12px; font-size: 16px; font-weight: 600; border-radius: 9px; }}
+QLabel#inputError {{ color: {t['accent_text']}; }}
 
 /* ---------- кнопки и поля ---------- */
 QPushButton {{
@@ -218,7 +228,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     border: 1px solid {t['border2']}; border-radius: 7px; padding: 4px 7px;
     selection-background-color: {t['select']}; selection-color: white;
 }}
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {t['accent']}; }}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {t['select']}; }}
 QAbstractSpinBox QLineEdit, QComboBox QLineEdit {{ border: none; padding: 0; margin: 0; background: transparent; }}
 QComboBox::drop-down {{ border: none; width: 20px; }}
 QComboBox::down-arrow {{ image: url({down}); width: 10px; height: 10px; }}

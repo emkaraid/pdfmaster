@@ -131,6 +131,30 @@ jobs:
           if ($installer.ExitCode -ne 0) { throw "Installation failed" }
           $app = Start-Process "$dest\PDFMaster.exe" -ArgumentList "`"$PWD\tests\fixtures\act_word.pdf`"" -PassThru -Wait
           if ($app.ExitCode -ne 0 -or -not (Select-String -Path "$env:PDFM_SELFTEST_SHOT.txt" -Pattern "ready=True .*ocr=True" -Quiet)) { throw "Installed app failed" }
+      - name: Проверка обновления с версии 1.1.1
+        if: github.repository == 'emkaraid/pdfmaster'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QT_QPA_PLATFORM: offscreen
+          PDFM_SELFTEST_SHOT: ${{ runner.temp }}\upgraded.png
+          PDFM_SETTINGS: ${{ runner.temp }}\upgrade.ini
+          PDFM_SUPPORT_DIR: ${{ runner.temp }}\upgrade-support
+        run: |
+          $legacy = "$env:RUNNER_TEMP\legacy.exe"
+          gh release download v1.1.1 -R emkaraid/pdfmaster -p "PDF-masterskaya-windows-setup.exe" -O $legacy
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $legacy -Algorithm SHA256).Hash -ne "6e7a33547602e16f9120e78dbeb8428533a0c8ce6b69c8cebd9b3785ee7977c9") { throw "Legacy package mismatch" }
+          $env:GH_TOKEN = $null
+          $programs = [Environment]::GetFolderPath("LocalApplicationData") + "\Programs"
+          $old = "$programs\PDF-masterskaya"
+          $new = "$programs\PDFMaster"
+          $argsInstall = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER"
+          $first = Start-Process $legacy -ArgumentList "$argsInstall /DIR=`"$old`"" -Wait -PassThru
+          if ($first.ExitCode -ne 0 -or !(Test-Path "$old\PDFMaster.exe")) { throw "Legacy installation failed" }
+          $second = Start-Process "dist/PDFMaster-windows-setup.exe" -ArgumentList "$argsInstall /DIR=`"$new`"" -Wait -PassThru
+          if ($second.ExitCode -ne 0 -or (Test-Path "$old\PDFMaster.exe")) { throw "Upgrade failed" }
+          $app = Start-Process "$new\PDFMaster.exe" -ArgumentList "`"$PWD\tests\fixtures\act_word.pdf`"" -Wait -PassThru
+          if ($app.ExitCode -ne 0 -or !(Select-String -Path "$env:PDFM_SELFTEST_SHOT.txt" -Pattern "ready=True .*ocr=True")) { throw "Upgraded app failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, Q
                                QMessageBox, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
-from ..core import fileguard, images, ops
+from ..core import bake, fileguard, images, ops
 from ..core.model import DocModel, NeedPassword, WrongPassword
 from ..core.textlines import color_int_to_rgb, rgb_to_hex
 from ..render.budget import ECONOMY
@@ -76,7 +76,9 @@ class SearchBar(QFrame):
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Найти в документе")
         self.edit.setClearButtonEnabled(True)
+        self.edit.setAccessibleName("Поиск по документу")
         self.edit.returnPressed.connect(self._enter)
+        self.edit.textChanged.connect(tab.reset_search)
         self.count = QLabel("")
         self.count.setMinimumWidth(90)
         prev = QToolButton()
@@ -90,6 +92,10 @@ class SearchBar(QFrame):
         close = QToolButton()
         close.setIcon(icons.icon("close"))
         close.setAutoRaise(True)
+        close.setToolTip("Закрыть поиск (Esc)")
+        for button, label in ((prev, "Предыдущее совпадение"), (nxt, "Следующее совпадение"), (close, "Закрыть поиск")):
+            button.setAccessibleName(label)
+            button.setCursor(Qt.PointingHandCursor)
         close.clicked.connect(tab.close_search)
         lay.addWidget(QLabel("Поиск:"))
         lay.addWidget(self.edit, 1)
@@ -311,6 +317,10 @@ class DocTab(QWidget):
         self.model.listeners.remove(self._model_changed)
         self.model.listeners.remove(self.draft.schedule)
         self.service.sync_tab(id(self))
+        self.thumbs._pix.clear()
+        self.organizer.grid._pix.clear()
+        for item in self.view.items_by_pid.values():
+            item.tile = item.base = None
         self._lines.clear()
         self._lines_pending.clear()
         self._assets_q.clear()
@@ -571,6 +581,11 @@ class DocTab(QWidget):
             return
         pid, o = self.view.selected_obj()
         if o is not None and o["t"] == "text":
+            page = self.model.src_page(self.view.items_by_pid[pid].ref)
+            if not bake.fits_sheet(page, dict(o, **ch)):
+                self.toast("Текст не помещается на листе. Уменьшите размер или переместите надпись")
+                self.update_props()
+                return
             o.update(ch)
             self.last_text_style.update({k: v for k, v in ch.items() if k in self.last_text_style})
             self.model.commit()
@@ -928,14 +943,17 @@ class DocTab(QWidget):
         self.searchbar.edit.setFocus()
         self.searchbar.edit.selectAll()
 
-    def close_search(self) -> None:
+    def reset_search(self) -> None:
         self.service.cancel(("search", id(self)))
         self._refresh_search.stop()
         self.searchbar.count.clear()
         self.searchbar._last = ""
-        self.searchbar.hide()
         self._search = {"query": "", "results": {}, "flat": [], "i": -1}
         self.view.show_search({}, None)
+
+    def close_search(self) -> None:
+        self.reset_search()
+        self.searchbar.hide()
         self.view.setFocus()
 
     def search(self, query: str, keep_pos: bool = False) -> None:
@@ -946,6 +964,7 @@ class DocTab(QWidget):
         prev = self._search.get("flat", [])[self._search.get("i", -1)] if keep_pos and self._search.get("flat") else None
         self.service.cancel(("search", id(self)))
         self._search["query"] = query
+        self.searchbar._last = query
         items = []
         for ref in self.model.pages:
             objs = [o for o in self.model.page_objs(ref["id"]) if o.get("t") != "image"]

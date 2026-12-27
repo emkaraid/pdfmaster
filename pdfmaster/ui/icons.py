@@ -16,7 +16,7 @@ def _ink(disabled=False) -> QColor:
 
 
 def _draw(name: str, p: QPainter, c: QColor) -> None:
-    pen = QPen(c, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    pen = QPen(c, 1.75, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.NoBrush)
     P = QPointF
@@ -45,7 +45,7 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
     elif name == "grid":
         for x in (3, 13):
             for y in (3, 13):
-                p.drawRect(QRectF(x, y, 8, 8))
+                p.drawRoundedRect(QRectF(x, y, 8, 8), 1.5, 1.5)
     elif name == "ruler":
         p.save(); p.translate(12, 12); p.rotate(-35)
         p.drawRect(QRectF(-11, -4, 22, 8))
@@ -53,8 +53,8 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
             p.drawLine(P(k, -4), P(k, -1 if k % 2 else 0))
         p.restore()
     elif name == "optimize":
-        p.drawRect(QRectF(5, 3, 14, 18))
-        p.drawLine(P(12, 7), P(12, 15)); p.drawLine(P(9, 12), P(12, 15)); p.drawLine(P(15, 12), P(12, 15))
+        p.drawRoundedRect(QRectF(4, 2, 16, 20), 2, 2)
+        p.drawLine(P(12, 6), P(12, 15)); p.drawLine(P(9, 12), P(12, 15)); p.drawLine(P(15, 12), P(12, 15))
         p.drawLine(P(8, 18), P(16, 18))
     elif name == "select":
         path = QPainterPath(P(6, 3)); path.lineTo(6, 19); path.lineTo(10, 15); path.lineTo(13, 21); path.lineTo(15, 20)
@@ -110,10 +110,14 @@ def _draw(name: str, p: QPainter, c: QColor) -> None:
         for a, b in ((P(3, 6), P(3, 2)), (P(21, 6), P(21, 2)), (P(3, 18), P(3, 22)), (P(21, 18), P(21, 22))):
             p.drawLine(a, b)
     elif name == "print":
-        p.drawRect(QRectF(7, 3, 10, 6))
-        p.drawRoundedRect(QRectF(3, 9, 18, 8), 2, 2)
-        p.drawRect(QRectF(7, 14, 10, 7))
-        p.drawLine(P(9, 17), P(15, 17))
+        p.drawRect(QRectF(6, 3, 12, 5))
+        body = QPainterPath(P(6, 17))
+        for point in (P(2, 17), P(2, 8), P(22, 8), P(22, 17), P(18, 17)):
+            body.lineTo(point)
+        p.drawPath(body)
+        p.drawPoint(P(18, 11))
+        p.drawRect(QRectF(6, 14, 12, 7))
+        p.drawLine(P(9, 17.5), P(15, 17.5))
     elif name == "search":
         p.drawEllipse(QRectF(3, 3, 13, 13)); p.drawLine(P(14, 14), P(21, 21))
     elif name == "rotate":

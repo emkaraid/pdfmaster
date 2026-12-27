@@ -288,8 +288,7 @@ class StampPanel(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(_title("Подписи и печати"))
-        lay.addWidget(_hint("Выберите образец и кликните на лист. Потом его можно двигать, тянуть за угол "
-                            "(пропорции сохраняются) и вращать за верхний кружок."))
+        lay.addWidget(_hint("Выберите образец и нажмите на лист. Для второй вставки выберите образец ещё раз."))
         b1 = QPushButton(icons.icon("stamp"), "Загрузить скан…")
         b1.setToolTip("JPG, PNG, HEIC или PDF; фон удаляется автоматически")
         b1.clicked.connect(self.importScan.emit)
@@ -424,7 +423,6 @@ class EditGuide(QWidget):
         block.addWidget(QLabel("Выберите строку на листе"))
         block.addWidget(_hint("Здесь появятся шрифт, размер и цвет. Для правки нескольких строк "
                               "выберите «Править абзац целиком»."))
-        block.addWidget(_hint("Enter — закончить правку строки. ⌘Z — отменить изменение."))
         lay.addWidget(guide)
         lay.addSpacing(5)
         lay.addWidget(_title("Другие действия"))
@@ -502,7 +500,6 @@ class ScanPanel(QWidget):
             title_label.setWordWrap(True)
             lay.addWidget(title_label)
             lay.addWidget(_hint(hint))
-        lay.addWidget(_hint("Для повторной правки нажмите на замену. ⌘Z отменяет последнее действие. Esc завершает работу со сканом."))
         lay.addStretch(1)
 
 
@@ -515,8 +512,8 @@ class EraseProps(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(_title("Удалить область"))
-        lay.addWidget(_hint("Обведите рамкой область листа: текст, картинки и линии, целиком попавшие в неё, "
-                            "будут удалены из файла по-настоящему."))
+        lay.addWidget(_hint("Обведите целиком текст, изображение или поле формы. "
+                            "Связанные поля и электронные подписи защищены от удаления рамкой."))
         self.white = QCheckBox("Закрашивать область белым")
         self.white.setChecked(True)
         self.white.setToolTip("Скрывает и то, что попало в рамку лишь частично (например, длинные линии). "

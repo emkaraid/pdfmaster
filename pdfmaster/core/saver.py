@@ -20,6 +20,35 @@ COMPRESS = {
 }
 
 
+def _select(doc, order, extract):
+    # MuPDF select() пересоздаёт каталог. Сохраняем исходные ссылки на
+    # файлы (включая /Desc, /UF, /Params), без повторной упаковки потоков.
+    cat = doc.pdf_catalog()
+    saved = {}
+    if not extract:
+        for key in ("Names/EmbeddedFiles", "AF", "Collection"):
+            kind, value = doc.xref_get_key(cat, key)
+            if kind != "null":
+                saved[key] = value
+    if not extract and doc.is_form_pdf:
+        # Перед возвратом дерева убираем из него виджеты исключённых листов.
+        for i in sorted(set(range(doc.page_count)) - set(order)):
+            page = doc[i]
+            for widget in list(page.widgets()):
+                page.delete_widget(widget)
+        kind, form = doc.xref_get_key(cat, "AcroForm")
+        if kind != "null":
+            saved["AcroForm"] = form
+    doc.select(order)
+    for key, value in saved.items():
+        doc.xref_set_key(doc.pdf_catalog(), key, value)
+
+
+def _attachments(doc):
+    return sorted((name, hashlib.sha256(doc.embfile_get(i)).digest())
+                  for i, name in enumerate(doc.embfile_names()))
+
+
 def build_document(sources: dict, state: dict, assets: dict, page_ids: list[str] | None = None) -> fitz.Document:
     """Собирает новый fitz.Document по состоянию модели.
 
@@ -53,8 +82,8 @@ def build_document(sources: dict, state: dict, assets: dict, page_ids: list[str]
             offsets[ref["src"]] = out.page_count
             out.insert_pdf(sources[ref["src"]].doc)
         order.append(offsets[ref["src"]] + ref["idx"])
-    if order != list(range(out.page_count)):
-        out.select(order)
+    if order != list(range(out.page_count)) or page_ids is not None:
+        _select(out, order, page_ids is not None)
     ctx = BakeContext(assets=assets)
     objs = state.get("objs", {})
     for i, ref in enumerate(pages):
@@ -96,7 +125,7 @@ def save_options(main, options: dict) -> dict:
     return kw
 
 
-def write_atomic(path: str, writer, guard=None) -> dict:
+def write_atomic(path: str, writer, guard=None, *, verify=None) -> dict:
     """writer(tmp_path) пишет файл; затем он атомарно заменяет path."""
     d = os.path.dirname(os.path.abspath(path)) or "."
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".pdfm-tmp", dir=d)
@@ -112,6 +141,8 @@ def write_atomic(path: str, writer, guard=None) -> dict:
         else:
             check = fitz.open(tmp, filetype="pdf")
         with check:
+            if verify is not None:
+                verify(check)
             n = check.page_count
         if n <= 0:
             raise IOError("записанный файл пуст")
@@ -183,6 +214,17 @@ def save(sources: dict, state: dict, assets: dict, path: str, options: dict | No
             from . import optimize
             details = optimize.apply(doc, opt, progress)
             kw.update(optimize.save_kwargs(opt))
-        details.update(write_atomic(path, lambda tmp: doc.save(tmp, **kw), options.get("guard")))
-        n = doc.page_count
+        n = len(state["pages"]) if page_ids is None else len(set(page_ids))
+        remove = opt and opt.get("remove_attachments") and not (opt.get("phone_scans") or opt.get("target"))
+        attachments = [] if page_ids is not None or remove else _attachments(main.doc)
+
+        def verify(check):
+            if check.needs_pass and not check.authenticate(main.password or ""):
+                raise IOError("Не удалось открыть сохранённую копию с исходным паролем.")
+            if check.page_count != n:
+                raise IOError("После записи изменилось число страниц. Файл не заменён.")
+            if _attachments(check) != attachments:
+                raise IOError("Состав или содержимое вложений изменилось. Файл не заменён.")
+
+        details.update(write_atomic(path, lambda tmp: doc.save(tmp, **kw), options.get("guard"), verify=verify))
     return {"size": os.path.getsize(path), "pages": n, **details}

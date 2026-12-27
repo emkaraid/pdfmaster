@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import OrderedDict
 
 from PySide6.QtCore import QItemSelectionModel, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QListView, QListWidget, QListWidgetItem, QMenu, QStyle,
                                QStyledItemDelegate)
 
+from ..core.bake import erased_objects
 from ..core.ops import page_format
+from ..render.budget import ECONOMY
 from . import icons, theme
 
+THUMB_BYTES = (10 if ECONOMY else 32) * 1024**2
 PID = Qt.UserRole + 1
 LABEL_H = 18
 BTN = 26  # кнопки на миниатюре в сетке
@@ -86,7 +90,7 @@ class _Delegate(QStyledItemDelegate):
             self.panel.request(pid)
         if sel or cur:
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(theme.color("accent") if sel else theme.color("text3"), 2.4 if sel else 1.4))
+            p.setPen(QPen(theme.color("select") if sel else theme.color("accent"), 2.2))
             p.drawRect(box.adjusted(-1.5, -1.5, 1.5, 1.5))
         if self.panel.grid and hover:
             for name, br in self.buttons(r, pid).items():
@@ -102,7 +106,15 @@ class _Delegate(QStyledItemDelegate):
         p.setFont(f)
         p.setPen(opt.palette.color(opt.palette.ColorRole.Text))
         ty = int(r.y() + 8 + self.panel.thumb_w * 1.3 + 4) if self.panel.grid else int(box.bottom() + 3)
-        p.drawText(QRect(r.x(), ty, r.width(), LABEL_H), Qt.AlignCenter, str(num))
+        label = QRect(r.x(), ty, r.width(), LABEL_H)
+        if cur:
+            p.setPen(Qt.NoPen)
+            p.setBrush(theme.color("accent_tint2"))
+            badge = QRectF(0, 0, max(28, p.fontMetrics().horizontalAdvance(str(num)) + 14), LABEL_H)
+            badge.moveCenter(QPointF(label.center()))
+            p.drawRoundedRect(badge, 8, 8)
+            p.setPen(theme.color("accent_text"))
+        p.drawText(label, Qt.AlignCenter, str(num))
         if self.panel.grid:
             f.setBold(False)
             f.setPointSizeF(max(8.5, f.pointSizeF() - 1))
@@ -128,7 +140,7 @@ class ThumbPanel(QListWidget):
         self.grid = grid
         self.thumb_w = 170 if grid else 132
         self.current_pid = None
-        self._pix: dict = {}
+        self._pix = OrderedDict()
         self._pending: set = set()
         self._gap: int | None = None  # позиция «+» для вставки между листами
         self.setObjectName("thumbs")
@@ -159,7 +171,7 @@ class ThumbPanel(QListWidget):
         self.itemClicked.connect(lambda it: self.pageActivated.emit(self.row(it)))
         self.itemDoubleClicked.connect(lambda it: self.pageOpened.emit(self.row(it)))
         self.itemSelectionChanged.connect(lambda: self.selectionPids.emit(self.selected_pids()))
-        self.model().rowsMoved.connect(lambda *a: QTimer.singleShot(0, self._emit_order))
+        self.model().rowsMoved.connect(lambda *a: QTimer.singleShot(0, self, self._emit_order))
         self._building = False
 
     def set_thumb_width(self, w: int) -> None:
@@ -188,10 +200,22 @@ class ThumbPanel(QListWidget):
         ent = self._pix.get(pid)
         if ent is None:
             return None
+        self._pix.move_to_end(pid)
         key, pm = ent
         if key != self.thumb_key(pid):
             self.request(pid)
         return pm
+
+    def _remember(self, pid, key, pm):
+        self._pix[pid] = (key, pm)
+        self._pix.move_to_end(pid)
+        # Все листы одного масштаба, но альбомные и вертикальные занимают разный объём.
+        def size(pix):
+            return pix.width() * pix.height() * 4
+        used = sum(size(pix) for _, pix in self._pix.values())
+        while used > THUMB_BYTES and len(self._pix) > 1:
+            _, (_, oldest) = self._pix.popitem(last=False)
+            used -= size(oldest)
 
     def request(self, pid) -> None:
         if pid in self._pending:
@@ -205,10 +229,14 @@ class ThumbPanel(QListWidget):
         dpr = self.devicePixelRatioF()
         scale = min(self.thumb_w / max(1, w), self.thumb_w * 1.3 / max(1, h)) * dpr
         objs = [o for o in self.tab.model.page_objs(pid) if o.get("t") != "image"]
-        images = [o for o in self.tab.model.page_objs(pid) if o.get("t") == "image"]
+        hidden = erased_objects(self.tab.model.page_objs(pid))
+        images = [o for o in self.tab.model.page_objs(pid) if o.get("t") == "image" and o["id"] not in hidden]
 
         def done(res, pid=pid, key=key, scale=scale, images=images):
             self._pending.discard(pid)
+            if self.tab.model.page_ref(pid) is None or self.thumb_key(pid) != key:
+                self.viewport().update()
+                return
             _, _, w_, h_, x, y, data = res
             img = QImage(data, w_, h_, 3 * w_, QImage.Format_RGB888).copy()
             if images:  # печати поверх (как в просмотре — их рисует Qt)
@@ -227,7 +255,7 @@ class ThumbPanel(QListWidget):
                     p.drawImage(QRectF(-o["w"] / 2, -o["h"] / 2, o["w"], o["h"]), qi)
                     p.restore()
                 p.end()
-            self._pix[pid] = (key, QPixmap.fromImage(img))
+            self._remember(pid, key, QPixmap.fromImage(img))
             self.viewport().update()
 
         def fail(msg, pid=pid):
