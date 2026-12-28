@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QMessageBox
 
 from ..core.library import app_support_dir
 from ..core.model import DocModel, new_id
+from .dialogs import message_filename
 
 
 def root():
@@ -169,7 +170,8 @@ def recover(win, manual=False):
             box = QMessageBox(win)
             box.setWindowTitle("Восстановление после сбоя")
             box.setText("Остались несохранённые изменения")
-            box.setInformativeText(f"Открыть «{state['name']}» как отдельную копию?")
+            name = message_filename(box, state["name"])
+            box.setInformativeText(f"Открыть «{name}» как отдельную копию?")
             yes = box.addButton("Восстановить", QMessageBox.AcceptRole)
             discard = box.addButton("Удалить черновик", QMessageBox.DestructiveRole)
             box.addButton("Позже", QMessageBox.RejectRole)

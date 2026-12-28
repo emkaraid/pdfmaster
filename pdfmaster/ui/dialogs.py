@@ -11,6 +11,16 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBo
 from ..core import images
 
 
+def message_filename(box, name: str) -> str:
+    """Длинный номер без пробелов может выйти за край QMessageBox."""
+    box.setTextFormat(Qt.PlainText)
+    limit = min(390, box.screen().availableGeometry().width() // 2)
+    shown = box.fontMetrics().elidedText(name, Qt.ElideMiddle, limit)
+    if shown != name:
+        box.setToolTip(name)
+    return shown
+
+
 def pil_to_qimage(img: Image.Image) -> QImage:
     img = img.convert("RGBA")
     data = img.tobytes("raw", "RGBA")

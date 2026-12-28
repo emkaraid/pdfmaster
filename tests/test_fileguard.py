@@ -138,3 +138,74 @@ def test_save_as_after_conflict_keeps_copy_path(ui, tmp_path, fx, monkeypatch): 
     assert pump(app, until=lambda: not tab._saving)
     assert tab.model.path == copy and Path(a).read_bytes() == changed
     assert not tab.model.dirty
+
+
+@pytest.mark.parametrize("backup", [True, False])
+def test_metadata_only_silent_but_same_size_external_edit_protected(ui, tmp_path, fx, monkeypatch, backup):  # noqa: F811
+    app, ctx, win = ui
+    tab, path = open_copy(app, win, fx["act"], tmp_path)
+    old = ctx.settings.value("save/backup", True, type=bool)
+    ctx.settings.setValue("save/backup", backup)
+    conflicts = []
+    monkeypatch.setattr(tab, "_conflict_choice", lambda p: conflicts.append(p) or "cancel")
+    try:
+        # Изменилось лишь время. При сохранении всё равно проверяем содержимое.
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns - 4_000_000_000))
+        assert tab.model.disk_revision != fileguard.revision(path)
+        rotate(tab)
+        save(app, tab)
+        assert not conflicts and not tab.model.dirty
+        original = Path(path).read_bytes()
+        external = original.replace(b"%PDF-", b"%pdf-", 1)
+        assert original != external and len(original) == len(external)
+        Path(path).write_bytes(external)
+        rotate(tab)
+        result = []
+        tab.save(result.append)
+        assert pump(app, until=lambda: result)
+        assert result == [False] and conflicts == [path]
+        assert Path(path).read_bytes() == external and tab.model.dirty
+        if backup:
+            assert fileguard.backup_path(path).read_bytes() == Path(fx["act"]).read_bytes()
+        else:
+            assert not fileguard.backup_path(path).exists()
+    finally:
+        ctx.settings.setValue("save/backup", old)
+
+
+def test_save_conflict_cancel_copy_signals_completion(ui, tmp_path, fx, monkeypatch):  # noqa: F811
+    app, _, win = ui
+    tab, path = open_copy(app, win, fx["act"], tmp_path)
+    rotate(tab)
+    changed = Path(path).read_bytes() + b"\n"
+    Path(path).write_bytes(changed)
+    monkeypatch.setattr(tab, "_conflict_choice", lambda _: "copy")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: ("", ""))
+    results = []
+    tab.save(results.append)
+    assert results == [False] and tab.model.dirty and not tab._saving
+    assert Path(path).read_bytes() == changed
+
+
+def test_replace_requires_new_confirmation_if_file_changed_again(ui, tmp_path, fx, monkeypatch):  # noqa: F811
+    app, _, win = ui
+    tab, path = open_copy(app, win, fx["act"], tmp_path)
+    rotate(tab)
+    changed = Path(path).read_bytes() + b"\n"
+    Path(path).write_bytes(changed)
+    choices = []
+    def choose(_):
+        choices.append(True)
+        if len(choices) == 1:
+            Path(path).write_bytes(changed[:-1] + b" ")
+            stamp = os.stat(path)
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns - 4_000_000_000))
+            return "replace"
+        return "cancel"
+    monkeypatch.setattr(tab, "_conflict_choice", choose)
+    results = []
+    tab.save(results.append)
+    assert pump(app, until=lambda: results)
+    assert results == [False] and len(choices) == 2 and tab.model.dirty
+    assert Path(path).read_bytes() == changed[:-1] + b" "

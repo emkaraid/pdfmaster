@@ -154,8 +154,9 @@ QDialog QGroupBox::title {{ subcontrol-origin: margin; left: 10px; color: {t['te
     padding: 0 4px; font-weight: 600; }}
 QPushButton:focus {{ border-color: {t['select']}; }}
 QDialog QPushButton:default:enabled {{ background: {t['accent']}; color: {t['primary_ink']}; border-color: {t['accent']}; }}
-QDialog QDialogButtonBox QPushButton {{ min-width: 74px; padding: 7px 13px; }}
-QDialog QDialogButtonBox QPushButton:default {{ font-weight: 600; }}
+/* QMessageBox рассчитывает ширину по минимуму кнопок. Явный min-width
+   вытесняет размер текста, а смена шрифта при :default срезает края. */
+QDialog QDialogButtonBox QPushButton {{ padding: 7px 15px; font-weight: 500; }}
 QDialog QDialogButtonBox QPushButton:focus {{ border-color: {t['select']}; }}
 QDialog QPushButton:default:hover {{ background: {t['accent_hover']}; }}
 QLabel#scanPreview {{

@@ -35,6 +35,16 @@ def revision(path):
         return None
 
 
+def needs_confirmation(original, current, digest):
+    """Решение до запуска записи. Проверку содержимого выполняет check_and_backup."""
+    if original == current:
+        return False
+    # Finder и другие приложения могут менять атрибуты без правок PDF.
+    # Если это всё ещё тот же файл того же размера, проверим его байты
+    # в процессе сохранения. Без контрольной суммы пропускать вопрос нельзя.
+    return not (digest and original and current and original[:3] == current[:3])
+
+
 def backup_path(path):
     from .library import app_support_dir
     key = hashlib.sha256(os.fsencode(os.path.normcase(os.path.realpath(path)))).hexdigest()[:20]

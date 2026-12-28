@@ -334,3 +334,67 @@ def test_close_with_pending_fit(app, window, fx, monkeypatch):
     app.sendPostedEvents(None, QEvent.DeferredDelete)
     pump(app, 0.1)
     assert not errors
+
+
+@pytest.mark.parametrize("workspace,px", [("plan", None), ("studio", 16), ("focus", 14)])
+def test_dialog_captions_fit(app, window, tmp_path, fx, monkeypatch, workspace, px):
+    """Проверяем настоящие кнопки после показа, включая текст внутри отступов QSS."""
+    import json
+    from PySide6.QtWidgets import QMessageBox, QStyle, QStyleOptionButton
+    from pdfmaster.ui import recovery, updates
+
+    window.set_workspace(workspace)
+    tab = window.open_paths([fx["act"]])
+    tab.model.rotate_pages([tab.model.pages[0]["id"]])
+    checked = []
+    long_name = "A" * 170 + "-42.pdf"
+
+    def inspect(box):
+        if px:
+            font = box.font()
+            font.setPixelSize(px)
+            box.setFont(font)
+        box.show()
+        app.processEvents()
+        captions = set()
+        try:
+            for button in box.findChildren(QPushButton):
+                if not button.isVisibleTo(box) or not button.text():
+                    continue
+                text = button.text().replace("&", "")
+                captions.add(text)
+                option = QStyleOptionButton()
+                button.initStyleOption(option)
+                content = button.style().subElementRect(QStyle.SE_PushButtonContents, option, button)
+                assert button.fontMetrics().horizontalAdvance(text) <= content.width() + 1, text
+                position = button.mapTo(box, button.rect().topLeft())
+                assert box.rect().contains(button.rect().translated(position)), text
+            checked.append(captions)
+            if "Сохранить копию…" in captions:
+                assert box.defaultButton().text() == "Сохранить копию…"
+                assert box.escapeButton().text() == "Отмена"
+            if "Создать заново" in captions:
+                assert box.toolTip() == long_name and long_name not in box.text()
+                assert "-42.pdf" in box.text()
+        finally:
+            QTest.keyClick(box, Qt.Key_Escape)
+            box.hide()
+        return box.result()
+
+    monkeypatch.setattr(QMessageBox, "exec", inspect)
+    assert tab._conflict_choice(fx["act"]) == "cancel"
+    assert {"Сохранить копию…", "Открыть с диска", "Заменить", "Отмена"} == checked[-1]
+    assert tab._conflict_choice(long_name) == "cancel"
+    assert {"Сохранить копию…", "Создать заново", "Отмена"} == checked[-1]
+    assert not tab.can_close() and tab.model.dirty
+    assert "Не сохранять" in checked[-1]
+    updater = window.updater()
+    updater._release_message("Повторить проверку?", updates.PAGE, "Timeout", retry=True)
+    assert "Открыть выпуск на GitHub" in checked[-1]
+    updater._checked(updates._release_info("v999.0.0", "Список изменений"), None)
+    assert "Скачать и открыть" in checked[-1]
+    draft = recovery.root() / "tab-test"
+    draft.mkdir(parents=True)
+    (draft / "draft.json").write_text(json.dumps({"name": "Копия.pdf"}))
+    recovery.recover(window)
+    assert "Удалить черновик" in checked[-1] and (draft / "draft.json").exists()

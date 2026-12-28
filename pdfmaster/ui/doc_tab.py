@@ -15,7 +15,7 @@ from ..core.model import DocModel, NeedPassword, WrongPassword
 from ..core.textlines import color_int_to_rgb, rgb_to_hex
 from ..render.budget import ECONOMY
 from . import icons
-from .dialogs import SignatureDialog, SplitDialog, StampImportDialog
+from .dialogs import SignatureDialog, SplitDialog, StampImportDialog, message_filename
 from .page_view import PageView
 from .side_panel import SidePanel
 from .thumbs import ThumbPanel
@@ -1077,8 +1077,12 @@ class DocTab(QWidget):
     def save_as(self, done_cb=None, suggest_copy=False) -> None:
         if self.view.editing is not None:
             if not self.view.finish_edit(True):
+                if done_cb:
+                    done_cb(False)
                 return
         if not self._confirm_restrictions():
+            if done_cb:
+                done_cb(False)
             return
         start = self.model.path or os.path.join(self.ctx.last_dir(), self.model.name)
         if self._needs_scan_copy():
@@ -1087,6 +1091,9 @@ class DocTab(QWidget):
             start = os.path.splitext(start)[0] + " — копия.pdf"
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить как", start, PDF_FILTER)
         if not path:
+            # Конфликт может прийти уже во время ожидания сохранения при закрытии.
+            if done_cb:
+                done_cb(False)
             return
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
@@ -1096,19 +1103,30 @@ class DocTab(QWidget):
 
     def _conflict_choice(self, path):
         box = QMessageBox(self)
-        box.setWindowTitle("Файл изменился на диске")
+        box.setWindowTitle("Сохранение PDF")
         box.setIcon(QMessageBox.Warning)
-        box.setText(f"«{os.path.basename(path)}» изменён или перемещён после открытия.")
-        box.setInformativeText("Сохраните правки в отдельный файл. При замене версия на диске будет перезаписана.")
+        name = message_filename(box, os.path.basename(path))
+        present = os.path.isfile(path)
+        if present:
+            box.setText(f"Файл «{name}» изменился на диске.")
+            box.setInformativeText("Сохраните копию, чтобы оставить обе версии. "
+                                   "«Заменить» запишет ваши правки поверх версии на диске.")
+        else:
+            box.setText(f"Файл «{name}» не найден в исходной папке.")
+            box.setInformativeText("Сохраните правки в новом файле или создайте PDF заново на прежнем месте.")
         copy = box.addButton("Сохранить копию…", QMessageBox.AcceptRole)
-        reload = box.addButton("Перечитать с диска", QMessageBox.ActionRole)
-        reload.setEnabled(os.path.isfile(path))
-        replace = box.addButton("Заменить", QMessageBox.DestructiveRole)
+        choices = {copy: "copy"}
+        if present:
+            choices[box.addButton("Открыть с диска", QMessageBox.ActionRole)] = "reload"
+        replace = box.addButton("Заменить" if present else "Создать заново", QMessageBox.DestructiveRole)
+        choices[replace] = "replace"
         cancel = box.addButton("Отмена", QMessageBox.RejectRole)
         box.setEscapeButton(cancel)
         box.setDefaultButton(copy)
         box.exec()
-        return {copy: "copy", reload: "reload", replace: "replace"}.get(box.clickedButton(), "cancel")
+        choice = choices.get(box.clickedButton(), "cancel")
+        box.deleteLater()
+        return choice
 
     def _conflict(self, path, done_cb, current):
         try:
@@ -1186,9 +1204,15 @@ class DocTab(QWidget):
             if done_cb:
                 done_cb(False)
             return
-        if current and revision != (self.model.disk_revision if override is ... else override):
-            self._conflict(path, done_cb, True)
-            return
+        if current:
+            if override is ...:
+                changed = fileguard.needs_confirmation(self.model.disk_revision, revision, self.model.disk_digest)
+            else:
+                # Замена разрешена только для той версии, которую подтвердил пользователь.
+                changed = revision != override
+            if changed:
+                self._conflict(path, done_cb, True)
+                return
         if os.path.islink(path):
             path = os.path.realpath(path)
         guard = {"revision": revision}
@@ -1350,7 +1374,7 @@ class DocTab(QWidget):
             return True
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
-        box.setText(f"Сохранить изменения в «{self.model.name}»?")
+        box.setText(f"Сохранить изменения в «{message_filename(box, self.model.name)}»?")
         box.setInformativeText("Если не сохранить, изменения пропадут.")
         sb = box.addButton("Сохранить", QMessageBox.AcceptRole)
         db = box.addButton("Не сохранять", QMessageBox.DestructiveRole)
@@ -1358,6 +1382,7 @@ class DocTab(QWidget):
         box.setDefaultButton(sb)
         box.exec()
         b = box.clickedButton()
+        box.deleteLater()
         if b is db:
             return True
         if b is sb:
